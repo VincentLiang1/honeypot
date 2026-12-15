@@ -165,7 +165,9 @@ class BindFailureTests(_InTempDir):
 
     def test_hint_for_each_known_error(self):
         self.assertIn("占用", bind_error_hint(OSError(errno.EADDRINUSE, "x"), "tcp", 25))
-        self.assertIn("protocol=udp", bind_error_hint(OSError(getattr(errno, "WSAEACCES", errno.EACCES), "x"), "udp", 53))
+        denied = bind_error_hint(OSError(getattr(errno, "WSAEACCES", errno.EACCES), "x"), "udp", 53)
+        self.assertIn(":53", denied)               # 10013 也可能是被別的行程獨占：先叫人查 PID
+        self.assertIn("excludedportrange protocol=udp", denied)
         self.assertIn("interface", bind_error_hint(OSError(errno.EADDRNOTAVAIL, "x"), "tcp", 25))
         self.assertEqual(bind_error_hint(OSError(errno.ENOENT, "x"), "tcp", 25), "")
 

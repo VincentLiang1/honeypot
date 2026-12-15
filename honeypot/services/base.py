@@ -52,7 +52,9 @@ def bind_error_hint(exc: OSError, proto: str, port: int) -> str:
     if code == errno.EADDRINUSE:
         return f"port 已被其他程式占用，用 netstat -ano -p {proto} | findstr :{port} 查 PID"
     if code in (errno.EACCES, getattr(errno, "WSAEACCES", errno.EACCES)):
-        return f"port 被系統保留（Hyper-V / WSL）或被拒絕，用 netsh int ipv4 show excludedportrange protocol={proto} 查"
+        # Windows 上被別的行程獨占（http.sys、其他帳號跑的服務）也會回 10013，不一定是保留區段
+        return (f"port 被別的程式獨占或被系統保留（Hyper-V / WSL）：先用 netstat -ano -p {proto} | findstr :{port} 查 PID，"
+                f"查不到再看 netsh int ipv4 show excludedportrange protocol={proto}")
     if code == errno.EADDRNOTAVAIL:
         return "interface 不是這台機器的 IPv4 位址，檢查 config.json 的 interface"
     return ""
