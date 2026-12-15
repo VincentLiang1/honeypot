@@ -65,8 +65,8 @@ def parse_session_request(data: bytes) -> dict[str, str] | None:
 def parse_negotiate(data: bytes) -> dict[str, Any] | None:
     """NetBIOS session message 包著的 SMB1 / SMB2 標頭與 Negotiate 方言。不是 SMB 就回 None。
 
-    回傳 smb_version（"SMB1" / "SMB2"）、command（不是 Negotiate 時）、dialects（list）。
-    方言區被截斷就只回報已經讀到的部分。
+    回傳 smb_version（"SMB1" / "SMB2"）、command（不是 Negotiate 時）、dialects（list）、
+    truncated（封包不完整時）。方言區被截斷就只回報已經讀到的部分。
     """
     try:
         rd = ByteReader(data)
@@ -92,7 +92,7 @@ def parse_negotiate(data: bytes) -> dict[str, Any] | None:
                 if item.startswith(b"\x02") and len(dialects) < MAX_DIALECTS:
                     dialects.append(item[1:MAX_DIALECT_CHARS + 1].decode("latin-1"))
         except ValueError:
-            pass
+            info["truncated"] = True
         info["dialects"] = dialects
         return info
 
@@ -113,7 +113,7 @@ def parse_negotiate(data: bytes) -> dict[str, Any] | None:
                 code = _le16(msg)
                 dialects.append(SMB2_DIALECTS.get(code, f"0x{code:04x}"))
         except ValueError:
-            pass
+            info["truncated"] = True
         info["dialects"] = dialects
         return info
     return None
@@ -158,6 +158,9 @@ class SmbService(Service):
         details.update(neg)
         if "command" in neg:
             return self.event(addr, f"{neg['smb_version']} 指令 {neg['command']}（不是 Negotiate）", **details)
+        if neg.get("truncated") and not neg["dialects"]:
+            # 標頭就斷了：看不出是不是 Negotiate，不要標成 Negotiate
+            return self.event(addr, f"{neg['smb_version']} 封包不完整（讀不到指令或方言）", **details)
         message = f"{neg['smb_version']} Negotiate"
         if neg["dialects"]:
             message += f"：{', '.join(neg['dialects'])}"[:MESSAGE_PREVIEW]

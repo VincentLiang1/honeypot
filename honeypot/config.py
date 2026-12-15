@@ -48,6 +48,9 @@ DEFAULTS: dict[str, Any] = {
             "smtp_server": "",
             "smtp_port": 587,
             "use_tls": True,
+            "tls_verify": True,         # STARTTLS 驗 relay 的憑證；false 時同網段的人能冒充 relay 拿帳密
+            "tls_ca_file": "",          # 內部 relay 用自簽憑證時，它的 CA 憑證檔（PEM）
+            "tls_server_name": "",      # smtp_server 填 IP 時，憑證上的主機名
             "username": "",
             "password": "",
             "from_email": "",
@@ -150,6 +153,9 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ConfigError("notify.email.enabled 為 true 時必須填 smtp_server")
         if not email.get("to_emails"):
             raise ConfigError("notify.email.enabled 為 true 時必須填 to_emails")
+        ca_file = email.get("tls_ca_file")
+        if ca_file and not os.path.isfile(ca_file):
+            raise ConfigError(f"notify.email.tls_ca_file 找不到檔案：{ca_file}")
         if isinstance(email["to_emails"], str):
             email["to_emails"] = [
                 addr.strip() for addr in email["to_emails"].split(",") if addr.strip()

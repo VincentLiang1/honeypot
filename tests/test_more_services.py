@@ -5,9 +5,11 @@ import io
 import json
 import os
 import socket
+import struct
 import tempfile
 import time
 import unittest
+from unittest import mock
 from email.message import EmailMessage
 
 from honeypot.config import DEFAULTS, SERVICE_PORTS, ConfigError, load_config, validate_config
@@ -207,6 +209,19 @@ class BannerServiceTests(unittest.TestCase):
         self.assertIn("admin", ev.details.get("text", ""))
         self.assertIn("Telnet 連線：admin", ev.message)
 
+    def test_telnet_negotiation_then_reset_is_still_logged(self):
+        """協商完不讀 banner 就斷（Windows 上會送 RST）：第二輪 recv 的 ConnectionResetError 不能把協商那包丟掉。"""
+        svc = self._start("telnet")
+        s = socket.create_connection((LOCAL, svc.port), timeout=5)
+        s.sendall(TELNET_IAC)
+        time.sleep(0.3)                                              # 讓 server 先收到協商那包
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh", 1, 0))
+        s.close()                                                    # linger 0：送 RST
+        self.cap.wait_events(1)
+        ev, _ = self.cap.events[0]
+        self.assertNotIn("Reset", ev.message)
+        self.assertEqual(ev.details.get("head_hex", "")[:8], "ff fd 03")
+
     def test_telnet_negotiation_then_silence_is_still_logged(self):
         """協商完就沒下文（掃描器常見）：記下協商那包，不要記成「沒送資料」。"""
         svc = self._start("telnet")
@@ -233,6 +248,47 @@ class TelnetNegotiationTests(unittest.TestCase):
         self.assertFalse(telnet_negotiation_only(b"\xff\xfb\x18root\r\n"))   # 協商後面直接接帳號（bot 常見）
         self.assertFalse(telnet_negotiation_only(b""))
         self.assertFalse(telnet_negotiation_only(b"\xff"))                   # 半個 IAC 不算協商
+
+
+class HttpPartialRequestTests(unittest.TestCase):
+    """沒照規矩用 CRLFCRLF 結尾的請求（nc、手寫掃描器只用 LF）：逾時後要記下已收到的 method / path，不是只記 TimeoutError。"""
+
+    def setUp(self):
+        quiet_logging()
+        self.notifier, self.cap = make_notifier(make_cfg())
+        self.addCleanup(self.notifier.close)
+
+    def test_lf_only_request_parsed(self):
+        from honeypot.services.http import parse_request
+
+        req = parse_request(b"GET /admin HTTP/1.0\nUser-Agent: nc\n\nbody")
+        self.assertEqual((req["method"], req["path"], req["version"]), ("GET", "/admin", "HTTP/1.0"))
+        self.assertEqual(req["headers"], {"User-Agent": "nc"})
+
+    def test_unterminated_request_logged_after_timeout(self):
+        svc = create_service("http_8080", svc_cfg(), self.notifier, DEFAULTS["http_response"])
+        svc.client_timeout = 0.5
+        svc.start()
+        self.addCleanup(svc.stop)
+        with socket.create_connection((LOCAL, svc.port), timeout=5) as s:
+            s.sendall(b"GET /admin HTTP/1.0\nUser-Agent: nc\n")     # 少了最後的空行，也不關連線
+            drain(s)
+        self.cap.wait_events(1)
+        ev, _ = self.cap.events[0]
+        self.assertEqual(ev.details.get("path"), "/admin", ev.message)
+        self.assertEqual(ev.details.get("user_agent"), "nc")
+
+    def test_nothing_sent_is_still_a_timeout(self):
+        """一個 byte 都沒收到：照舊記成逾時，不要變成看起來有內容的請求。"""
+        svc = create_service("http_8080", svc_cfg(), self.notifier, DEFAULTS["http_response"])
+        svc.client_timeout = 0.3
+        svc.start()
+        self.addCleanup(svc.stop)
+        with socket.create_connection((LOCAL, svc.port), timeout=5) as s:
+            drain(s)
+        self.cap.wait_events(1)
+        ev, _ = self.cap.events[0]
+        self.assertNotIn("path", ev.details)
 
 
 class HttpAliasTests(unittest.TestCase):
@@ -386,6 +442,24 @@ class UdpServiceTests(unittest.TestCase):
         self.assertIn("非 DNS", ev.message)
 
 
+class EventClipTests(unittest.TestCase):
+    """path、User-Agent、SNI 不截的話，一個 64 KiB 的請求就是上百 KB 的 log，幾百個請求寫滿當天上限。"""
+
+    def test_long_fields_clipped(self):
+        from honeypot.notify import MAX_FIELD, MAX_MESSAGE
+
+        path = "/" + "A" * 65535
+        ev = Event(service="http", message=f"HTTP GET {path}", details={"path": path, "bytes": 65536})
+        self.assertLessEqual(len(ev.message), MAX_MESSAGE + 20)
+        self.assertLessEqual(len(ev.details["path"]), MAX_FIELD + 20)
+        self.assertIn("共 65536 字", ev.details["path"])            # 看得出被截過、原本多長
+        self.assertEqual(ev.details["bytes"], 65536)                 # 不是文字的欄位不動
+
+    def test_short_fields_untouched(self):
+        ev = Event(service="http", message="HTTP GET /x", details={"path": "/x"})
+        self.assertEqual((ev.message, ev.details["path"]), ("HTTP GET /x", "/x"))
+
+
 class EventSanitizeTests(unittest.TestCase):
     def test_control_characters_never_reach_subject_or_log(self):
         """DNS 名稱、SNMP community 是攻擊者的 byte：帶換行會讓 EmailMessage 的 Subject 炸掉、log 被偽造一行。"""
@@ -465,6 +539,18 @@ class SetupCheckPortsTests(unittest.TestCase):
         self.assertEqual(written["services"]["ssh"], {"enabled": False})
         self.assertEqual(written["notify"]["email"]["password"], "")
         self.assertNotIn("secret-from-env", json.dumps(written))
+
+    def test_upgrade_port_clash_keeps_users_service(self):
+        """http 早就改到 8080，升級補上的 http_8080 也是 8080：要關新的那個，不是使用者自己設的。"""
+        cfg = self._cfg_from({"services": {"http": {"enabled": True, "port": 8080}}})
+        cfg["services"]["http"]["enabled"] = True
+        cfg["services"]["http_8080"]["enabled"] = True
+        new = cfg["services"].pop("http_8080")                       # 新的排在前面：不能靠順序碰巧留對
+        cfg["services"] = {"http_8080": new, **cfg["services"]}
+        with mock.patch.object(self.setup, "_bind_error", return_value=None):
+            self.assertTrue(self._check_ports(cfg))
+        self.assertTrue(cfg["services"]["http"]["enabled"])
+        self.assertFalse(cfg["services"]["http_8080"]["enabled"])
 
     def test_nothing_bindable_leaves_config_untouched(self):
         """全部綁不到時不能把全部 enabled=false 寫回去，不然下次開機服務就以「沒有任何服務」失敗、被 SCM 一直重啟。"""

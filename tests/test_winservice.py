@@ -141,5 +141,16 @@ class CommandLineTests(unittest.TestCase):
         self.assertTrue(line.endswith('--service -c "' + __import__("os").path.abspath("cfg.json") + '"'))
 
 
+class SystemExeTests(unittest.TestCase):
+    def test_full_path_in_system32(self):
+        """只給 "sc.exe" 時會先找程式資料夾與目前目錄：被放一個同名檔就以管理員身分執行。"""
+        import os
+
+        path = ws.system_exe("sc.exe")
+        self.assertTrue(os.path.isabs(path))
+        self.assertEqual(os.path.basename(os.path.dirname(path)).lower(), "system32")
+        self.assertTrue(os.path.isfile(path))
+
+
 if __name__ == "__main__":
     unittest.main()

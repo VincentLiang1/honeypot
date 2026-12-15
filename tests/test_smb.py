@@ -82,6 +82,13 @@ class SmbParseTests(unittest.TestCase):
         huge = smb2_negotiate(*([0x0202] * 100))
         self.assertEqual(len(parse_negotiate(huge)["dialects"]), 16)
 
+    def test_truncated_header_not_called_negotiate(self):
+        """標頭就斷了：看不出是什麼指令，不能標成 Negotiate。"""
+        for raw in (b"\xffSMB", b"\xffSMB\x72" + bytes(5), b"\xfeSMB" + bytes(6)):
+            info = parse_negotiate(_nbss(raw))
+            self.assertTrue(info.get("truncated"), raw)
+            self.assertEqual(info["dialects"], [])
+
     def test_session_request(self):
         self.assertEqual(parse_session_request(session_request()), {"called": "*SMBSERVER", "calling": "ATTACKER-PC"})
         self.assertIsNone(parse_session_request(ETERNALBLUE_STYLE))
@@ -150,6 +157,15 @@ class SmbServiceTests(unittest.TestCase):
         ev = self._event()
         self.assertIn("NetBIOS 工作階段請求（來自 NOSY）", ev.message)
 
+    def test_truncated_header_event(self):
+        svc = self._start()
+        with socket.create_connection((LOCAL, svc.port), timeout=5) as s:
+            s.sendall(_nbss(b"\xffSMB\x72" + bytes(5)))
+            drain(s)
+        ev = self._event()
+        self.assertIn("不完整", ev.message)
+        self.assertNotIn("Negotiate", ev.message)
+
     def test_non_smb_data_still_logged(self):
         svc = self._start()
         with socket.create_connection((LOCAL, svc.port), timeout=5) as s:
@@ -179,6 +195,7 @@ class SetupFreeSmbTests(unittest.TestCase):
             setattr(setup, attr, value)
         self.commands: list[list[str]] = []
         self.on_command = None
+        self.returncodes: dict[tuple[str, ...], int] = {}      # (exe, 參數…) 開頭 → 回傳碼
         patches = (mock.patch.object(setup, "run_quiet", side_effect=self._fake_run),
                    mock.patch.object(setup, "smb_host_state", return_value=json.loads(json.dumps(FAKE_STATE))))
         for p in patches:
@@ -190,10 +207,15 @@ class SetupFreeSmbTests(unittest.TestCase):
             json.dump({"services": {}}, fh)
 
     def _fake_run(self, cmd):
+        exe = cmd[0]
+        # 只給檔名的話 CreateProcess 會先找程式資料夾與目前目錄，被放同名檔就以管理員身分執行
+        self.assertTrue(os.path.isabs(exe) and os.path.dirname(exe).lower().endswith("system32"), exe)
+        cmd = [os.path.basename(exe).lower(), *cmd[1:]]
         self.commands.append(cmd)
         if self.on_command:
             self.on_command(cmd)
-        return mock.Mock(returncode=0, stdout="", stderr="")
+        rc = next((v for k, v in self.returncodes.items() if tuple(cmd[:len(k)]) == k), 0)
+        return mock.Mock(returncode=rc, stdout="", stderr="失敗訊息" if rc else "")
 
     def _cfg(self) -> dict:
         cfg = make_cfg()
@@ -224,7 +246,7 @@ class SetupFreeSmbTests(unittest.TestCase):
         self.assertEqual(pending, {"smb"})                       # holder 還占著：要重開機才放得出來
         self.assertIn(["sc.exe", "config", "LanmanServer", "start=", "disabled"], self.commands)
         self.assertIn(["sc.exe", "config", "srv2", "start=", "disabled"], self.commands)
-        netbios = [c for c in self.commands if c[0] == "reg"]
+        netbios = [c for c in self.commands if c[0] == "reg.exe"]
         self.assertEqual(len(netbios), 2)
         self.assertTrue(all(c[c.index("/d") + 1] == "2" for c in netbios))
         with open(self.setup.SMB_BACKUP, encoding="utf-8") as fh:
@@ -237,7 +259,7 @@ class SetupFreeSmbTests(unittest.TestCase):
             self.assertNotIn("smb", json.load(fh)["services"])
 
     def test_yes_and_freed_right_away(self):
-        self.on_command = lambda cmd: self.holder.close() if cmd[0] == "net" else None
+        self.on_command = lambda cmd: self.holder.close() if cmd[0] == "net.exe" else None
         self.assertEqual(self._free(self._cfg(), "y"), set())
 
     def test_backup_not_overwritten_on_second_run(self):
@@ -255,11 +277,119 @@ class SetupFreeSmbTests(unittest.TestCase):
         self.assertTrue(self.setup.restore_smb_host())
         self.assertIn(["sc.exe", "config", "srv2", "start=", "demand"], self.commands)
         self.assertIn(["sc.exe", "config", "LanmanServer", "start=", "auto"], self.commands)
-        restored = {c[2].rsplit("\\", 1)[1]: c[c.index("/d") + 1] for c in self.commands if c[0] == "reg"}
+        restored = {c[2].rsplit("\\", 1)[1]: c[c.index("/d") + 1] for c in self.commands if c[0] == "reg.exe"}
         self.assertEqual(restored, {"Tcpip_{aaaa}": "0", "Tcpip_{bbbb}": "1"})
         self.assertEqual(self.commands[-1], ["sc.exe", "start", "LanmanServer"])
         self.assertFalse(os.path.exists(self.setup.SMB_BACKUP))
-        self.assertFalse(self.setup.restore_smb_host())          # 沒有備份就不做事
+        self.assertIsNone(self.setup.restore_smb_host())         # 沒有備份就不做事
+
+    def _restore(self):
+        with open(self.setup.SMB_BACKUP, "w", encoding="utf-8") as fh:
+            json.dump(FAKE_STATE, fh)
+        with contextlib.redirect_stdout(io.StringIO()):
+            return self.setup.restore_smb_host()
+
+    def test_restore_failure_keeps_backup(self):
+        """有一步失敗卻刪掉備份、印「已還原」：之後再也還原不回最初的樣子。"""
+        self.returncodes[("reg.exe",)] = 1
+        self.assertFalse(self._restore())
+        self.assertTrue(os.path.exists(self.setup.SMB_BACKUP))
+        self.assertNotIn(["sc.exe", "start", "LanmanServer"], self.commands)
+
+    def test_restore_server_start_failure_keeps_backup(self):
+        """蜜罐還占著 445 時 Server 服務起不來（1063 之類）：不能當成還原成功。"""
+        self.returncodes[("sc.exe", "start", "LanmanServer")] = 1063
+        self.assertFalse(self._restore())
+        self.assertTrue(os.path.exists(self.setup.SMB_BACKUP))
+
+    def test_restore_server_already_running_is_ok(self):
+        self.returncodes[("sc.exe", "start", "LanmanServer")] = self.setup.SC_ALREADY_RUNNING
+        self.assertTrue(self._restore())
+        self.assertFalse(os.path.exists(self.setup.SMB_BACKUP))
+
+    def test_restore_smb_command_stops_honeypot_first(self):
+        """--restore-smb：蜜罐還占著 445 / 139 就啟動 Server 服務只會失敗；先關掉這兩個、停蜜罐，還原後再啟動。"""
+        from honeypot import winservice
+
+        with open(self.setup.SMB_BACKUP, "w", encoding="utf-8") as fh:
+            json.dump(FAKE_STATE, fh)
+        with mock.patch.object(winservice, "is_admin", return_value=True), \
+                mock.patch.object(self.setup, "service_exists", return_value=True), \
+                mock.patch.object(self.setup, "wait_stopped", return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.setup.restore_smb(), 0)
+        name = winservice.SERVICE_NAME
+        stop = self.commands.index(["sc.exe", "stop", name])
+        self.assertLess(stop, self.commands.index(["sc.exe", "start", "LanmanServer"]))
+        self.assertEqual(self.commands[-1], ["sc.exe", "start", name])
+        with open(self.setup.CONFIG_FILE, encoding="utf-8") as fh:
+            services = json.load(fh)["services"]
+        self.assertEqual((services["smb"], services["netbios"]), ({"enabled": False}, {"enabled": False}))
+
+    def test_second_run_before_reboot_does_not_ask(self):
+        """答應停用後還沒重開機又跑一次精靈：同一題預設 N，一路 Enter 就把 smb 關掉，重開機後蜜罐不收 445。"""
+        with open(self.setup.SMB_BACKUP, "w", encoding="utf-8") as fh:
+            json.dump(FAKE_STATE, fh)
+        disabled = {"services": {"LanmanServer": 4, "srv2": 4}, "netbios": {}}
+        with mock.patch.object(self.setup, "smb_host_state", return_value=disabled), \
+                mock.patch("builtins.input", side_effect=AssertionError("不該再問")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.setup.free_smb_ports(self._cfg()), {"smb"})
+        self.assertEqual(self.commands, [])
+
+    def test_wrong_interface_is_not_file_sharing(self):
+        """interface 寫死成別台的 IP（10049）：問「要停用檔案分享嗎」答 y 會白白停掉 Server 服務。"""
+        cfg = self._cfg()
+        cfg["services"]["smb"]["interface"] = "203.0.113.77"
+        with mock.patch("builtins.input", side_effect=AssertionError("不該問")):
+            self.assertEqual(self.setup.free_smb_ports(cfg), set())
+
+    def test_only_pending_ports_registers_without_start(self):
+        """只剩重開機後才放得出來的 port：check_ports 放行（不要誤判成「沒有 port」），但現在沒有可以啟動的服務。"""
+        cfg = self._cfg()
+        pending = self._free(cfg, "y")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(self.setup.check_ports(cfg, pending))
+        self.assertEqual(self.setup.enabled_now(cfg, pending), [])
+
+
+class LockFolderTests(unittest.TestCase):
+    """安裝資料夾只留 Administrators 與 SYSTEM：不然任何登入帳號都能改 .py、換掉 python.exe，以 LocalSystem 執行。"""
+
+    def setUp(self):
+        import setup
+
+        self.setup = setup
+        self.commands: list[list[str]] = []
+        self.fail_at: int | None = None
+        p = mock.patch.object(setup, "run_quiet", side_effect=self._fake_run)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _fake_run(self, cmd):
+        self.assertTrue(os.path.isabs(cmd[0]), cmd[0])
+        self.commands.append([os.path.basename(cmd[0]).lower(), *cmd[1:]])
+        failed = self.fail_at is not None and len(self.commands) - 1 == self.fail_at
+        return mock.Mock(returncode=5 if failed else 0, stdout="", stderr="拒絕存取")
+
+    def _lock(self, folder=r"C:\hp"):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return self.setup.lock_folder(folder)
+
+    def test_only_admins_and_system(self):
+        self.assertTrue(self._lock())
+        self.assertEqual([c[0] for c in self.commands], ["icacls.exe"] * 3)
+        self.assertIn(["/setowner", "*S-1-5-32-544"], [c[2:4] for c in self.commands])   # 擁有者能自己改權限：先收回
+        final = self.commands[-1]
+        self.assertEqual(final[1], r"C:\hp")
+        self.assertIn("/inheritance:r", final)                     # 不繼承 C:\ 的「Authenticated Users：修改」
+        grants = final[final.index("/grant:r") + 1:]
+        self.assertEqual([g for g in grants if ":" in g], ["*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F"])
+
+    def test_failure_reported(self):
+        self.fail_at = 1
+        self.assertFalse(self._lock())
+        self.assertEqual(len(self.commands), 2)                    # 失敗就停，不再往下做
 
 
 if __name__ == "__main__":

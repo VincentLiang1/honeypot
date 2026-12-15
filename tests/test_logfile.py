@@ -32,6 +32,50 @@ class DailyFileHandlerTests(unittest.TestCase):
         with open(daily_path(self.log_file, day), encoding="utf-8") as fh:
             return fh.read()
 
+    def test_cap_reached_raises_one_alert(self):
+        """寫滿上限後到午夜前的事件只寫 log 的都消失：只在 log 裡寫一行 WARNING 沒人會看到。"""
+        h = self._handler(daily_max_mb=0.001)                       # 約 1 KB
+        for i in range(50):
+            h.emit(_record(dt.datetime(2026, 11, 3, 12), "x" * 100))
+        alerts = h.take_alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("上限", alerts[0])
+        self.assertEqual(h.take_alerts(), [])                        # 取走就沒了，不會每秒寄一封
+        self.assertIn("0.001 MB", self._read(dt.date(2026, 11, 3)))  # 不是「0 MB」
+
+    def test_unopenable_file_alerts_once_a_day(self):
+        """當天的檔被唯讀或被別的程式鎖住：服務照跑、信照寄，log 卻是空的，沒有任何提示。"""
+        blocker = daily_path(self.log_file, dt.date.today())
+        os.makedirs(blocker)                                         # 同名資料夾：open 一定失敗
+        h = self._handler()
+        h.handleError = lambda record: None
+        h.prime()
+        h.emit(_record(dt.datetime.now(), "x"))
+        alerts = h.take_alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("寫不進 log", alerts[0])
+
+    def test_bootstrap_handler_does_not_purge(self):
+        """讀設定前的臨時 handler 只知道預設的 1827 天：清檔的話會刪掉設定要留更久的檔。"""
+        old = os.path.join(self.tmp, "honeypot-2000-01-01.log")
+        open(old, "w").close()
+        h = DailyFileHandler(self.log_file, 1827, 50, purge=False)
+        self.addCleanup(h.close)
+        h.prime()
+        self.assertTrue(os.path.exists(old))
+
+    def test_huge_keep_days_does_not_lose_records(self):
+        h = self._handler(keep_days=10**6)
+        h.handleError = lambda record: self.fail("清檔溢位讓這筆 log 遺失")
+        h.emit(_record(dt.datetime(2026, 11, 3, 12), "還在"))
+        self.assertIn("還在", self._read(dt.date(2026, 11, 3)))
+
+    def test_traceback_lines_use_crlf(self):
+        h = self._handler()
+        h.emit(_record(dt.datetime(2026, 11, 3, 12), "第一行\n第二行"))
+        with open(daily_path(self.log_file, dt.date(2026, 11, 3)), "rb") as fh:
+            self.assertIn(f"第一行{os.linesep}第二行".encode("utf-8"), fh.read())   # 舊版記事本只認 CRLF
+
     def test_daily_path_keeps_extension_last(self):
         self.assertEqual(daily_path("logs/honeypot.log", dt.date(2026, 11, 3)),
                          "logs/honeypot-2026-11-03.log")

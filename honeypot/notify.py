@@ -12,6 +12,7 @@ import queue
 import re
 import smtplib
 import socket
+import ssl
 import threading
 from dataclasses import dataclass, field
 from email.message import EmailMessage
@@ -25,6 +26,15 @@ MailSender = Callable[[str, str], None]  # (subject, body) -> None，失敗就�
 
 # C0 / DEL / C1 控制字元與 U+2028、U+2029：這些是 str.splitlines() 會切的字元（含 latin-1 解出來的 \x85）
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f  ]+")
+
+
+MAX_MESSAGE = 200     # 事件訊息（log 一行的開頭、信件主旨）最多幾個字
+MAX_FIELD = 300       # details 每個文字欄位最多幾個字：path、User-Agent、SNI 不截的話，幾百個請求就寫滿當天的 log 上限
+
+
+def clip(text: str, limit: int) -> str:
+    """超過 limit 就截斷並註明原長，看得出被截過。"""
+    return text if len(text) <= limit else f"{text[:limit]}…（共 {len(text)} 字）"
 
 
 def clean_text(text: str) -> str:
@@ -52,8 +62,9 @@ class Event:
     def __post_init__(self) -> None:
         # 攻擊者的 byte 只在這一處消毒：Event 一建好就是乾淨的，之後的 log、主旨、內文都不必再防。
         # details 重建成新 dict，不改呼叫端傳進來的那份。
-        self.message = clean_text(self.message)
-        self.details = {k: clean_text(v) if isinstance(v, str) else v for k, v in self.details.items()}
+        # 長度也在這裡統一截：64 KiB 的 path 一條就是上百 KB 的 log
+        self.message = clip(clean_text(self.message), MAX_MESSAGE)
+        self.details = {k: clip(clean_text(v), MAX_FIELD) if isinstance(v, str) else v for k, v in self.details.items()}
 
     @property
     def cooldown_id(self) -> str:
@@ -65,6 +76,20 @@ def hostname() -> str:
         return socket.gethostname()
     except OSError:
         return "unknown-host"
+
+
+def tls_context(email_cfg: dict[str, Any]) -> ssl.SSLContext:
+    """STARTTLS 用的 context：預設驗憑證與主機名。
+
+    smtplib.starttls() 不帶 context 時完全不驗，同網段的人冒充 relay 就拿得到 SMTP 帳密、讀得到告警信。
+    內部 relay 用自簽憑證時填 tls_ca_file；確定接受這個風險才設 tls_verify=false。
+    """
+    if not email_cfg.get("tls_verify", True):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    return ssl.create_default_context(cafile=email_cfg.get("tls_ca_file") or None)
 
 
 class SmtpMailSender:
@@ -84,7 +109,11 @@ class SmtpMailSender:
         timeout = cfg.get("timeout_seconds", 30)
         with smtplib.SMTP(cfg["smtp_server"], cfg["smtp_port"], timeout=timeout) as smtp:
             if cfg.get("use_tls", True):
-                smtp.starttls()
+                if cfg.get("tls_server_name"):
+                    # smtp_server 填 IP（DMZ 不一定有 DNS）時，憑證上寫的是主機名：拿它來比對。
+                    # smtplib 以 _host 當 server_hostname，沒有公開的參數可以改
+                    smtp._host = cfg["tls_server_name"]
+                smtp.starttls(context=tls_context(cfg))
             if cfg.get("username"):
                 smtp.login(cfg["username"], cfg["password"])
             smtp.send_message(msg)

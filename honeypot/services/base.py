@@ -11,6 +11,7 @@ import logging
 import socket
 import sys
 import threading
+import time
 from typing import Any
 
 from ..notify import Event, Notifier
@@ -18,6 +19,10 @@ from ..notify import Event, Notifier
 log = logging.getLogger("honeypot")
 
 HEX_BYTES = 32              # 事件的 head_hex 記前幾個 byte
+WARN_INTERVAL = 60.0        # 拒絕連線、accept 失敗這類警告，同一個服務幾秒最多寫一行（洪水時不能把 log 灌滿）
+
+# 每條連線一條執行緒：記下這條連線的總截止時間，所有 recv 都先看它（逐次逾時擋不住每 9 秒送 1 byte 的滴水連線）
+_conn = threading.local()
 UDP_MAX_DATAGRAM = 65535    # recvfrom 的緩衝區。Windows 上緩衝區比 datagram 小會丟 WSAEMSGSIZE 並把整包丟掉
 
 
@@ -65,10 +70,23 @@ def first_packet_details(data: bytes) -> dict[str, Any]:
     return {"bytes": len(data), "head_hex": data[:HEX_BYTES].hex(" ")}
 
 
+def recv_some(client: socket.socket, size: int = 4096) -> bytes:
+    """收一次；這條連線的總時限（Service.connection_deadline）到了就丟 socket.timeout。服務收資料一律走這裡。"""
+    deadline = getattr(_conn, "deadline", None)
+    if deadline is not None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("連線總時限已到")
+        current = client.gettimeout()
+        if current is None or current > left:
+            client.settimeout(left)
+    return client.recv(size)
+
+
 def recv_first(client: socket.socket) -> bytes:
     """收第一包；等到逾時就當作沒送（回 b""）。"""
     try:
-        return client.recv(4096)
+        return recv_some(client)
     except socket.timeout:
         return b""
 
@@ -116,6 +134,8 @@ class Service:
     proto = "tcp"              # 安裝精靈顯示用；UDP / TCP 由類別決定
     sock_type = socket.SOCK_STREAM
     client_timeout = 10.0      # 單一連線最多等幾秒沒資料就放棄
+    connection_deadline = 15.0 # 單一連線從頭到尾最多幾秒，不管對方送得多慢
+    max_clients = 256          # 同時處理中的連線上限；超過的連上就斷，免得執行緒開到資源耗盡、整個監聽死掉
     accept_timeout = 1.0       # accept / recvfrom 每秒醒一次檢查 stop 旗標
 
     def __init__(self, cfg: dict[str, Any], notifier: Notifier, name: str | None = None):
@@ -128,6 +148,9 @@ class Service:
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        self._slots = threading.BoundedSemaphore(self.max_clients)
+        self._warned_at = float("-inf")
+        self._suppressed = 0       # 上次寫警告之後又壓下來幾次
 
     # ---- 生命週期 ----
 
@@ -169,16 +192,54 @@ class Service:
                 client, addr = sock.accept()
             except socket.timeout:
                 continue
-            except OSError:
+            except OSError as exc:
                 if self._stop.is_set():
                     break
-                log.exception("[%s] accept 失敗", self.name)
-                break
+                # 資源暫時用盡（WSAENOBUFS 之類）：記一行、歇一拍再收。break 的話這個 port 就無聲地永久停聽
+                self._warn(f"accept 失敗：{exc}")
+                self._stop.wait(self.accept_timeout)
+                continue
+            if not self._slots.acquire(blocking=False):
+                self._close(client)
+                self._warn(f"同時連線已達上限 {self.max_clients}，新連線直接斷開")
+                continue
             client.settimeout(self.client_timeout)
-            threading.Thread(
-                target=self._serve, args=(client, addr),
-                name=f"{self.name}-{addr[0]}", daemon=True,
-            ).start()
+            try:
+                threading.Thread(
+                    target=self._serve_slot, args=(client, addr),
+                    name=f"{self.name}-{addr[0]}", daemon=True,
+                ).start()
+            except RuntimeError as exc:        # 開不了執行緒：放掉這條，監聽照跑
+                self._slots.release()
+                self._close(client)
+                self._warn(f"開不了處理連線的執行緒：{exc}")
+                self._stop.wait(self.accept_timeout)
+
+    def _warn(self, message: str) -> None:
+        """同一個服務 WARN_INTERVAL 秒內只寫一行，其餘累計到下一行一起報。"""
+        now = time.monotonic()
+        if now - self._warned_at < WARN_INTERVAL:
+            self._suppressed += 1
+            return
+        extra = f"（前 {WARN_INTERVAL:.0f} 秒內另有 {self._suppressed} 次沒寫出）" if self._suppressed else ""
+        log.warning("[%s] %s%s", self.name, message, extra)
+        self._warned_at, self._suppressed = now, 0
+
+    @staticmethod
+    def _close(client: socket.socket) -> None:
+        try:
+            client.close()
+        except OSError:
+            pass
+
+    def _serve_slot(self, client: socket.socket, addr: tuple[str, int]) -> None:
+        """處理連線的執行緒本體：設好這條連線的總截止時間，做完一定還回名額。"""
+        _conn.deadline = time.monotonic() + self.connection_deadline
+        try:
+            self._serve(client, addr)
+        finally:
+            _conn.deadline = None
+            self._slots.release()
 
     def _serve(self, client: socket.socket, addr: tuple[str, int]) -> None:
         event: Event | None = None
@@ -214,10 +275,19 @@ class Service:
 
     @staticmethod
     def recv_until(client: socket.socket, marker: bytes, limit: int) -> bytes:
-        """收到 marker 或滿 limit bytes 或對方關閉為止。"""
+        """收到 marker 或滿 limit bytes 或對方關閉為止。
+
+        已經收到一些、之後逾時或被重設：回傳收到的部分（沒照規矩結尾的請求也要記下內容）；
+        一個 byte 都沒收到就照樣丟出例外，由 _serve 記成逾時。
+        """
         buf = b""
         while marker not in buf and len(buf) < limit:
-            chunk = client.recv(4096)
+            try:
+                chunk = recv_some(client)
+            except OSError:
+                if not buf:
+                    raise
+                break
             if not chunk:
                 break
             buf += chunk

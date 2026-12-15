@@ -1,9 +1,14 @@
 """SmtpMailSender 的 mock 測試：確認 starttls / login / send_message 的呼叫順序與信件欄位。"""
 
+import os
+import ssl
+import tempfile
 import unittest
 from unittest import mock
 
-from honeypot.notify import Event, Notifier, SmtpMailSender
+from honeypot.config import ConfigError, validate_config
+from honeypot.notify import Event, Notifier, SmtpMailSender, tls_context
+from tests.helpers import make_cfg
 
 
 EMAIL_CFG = {
@@ -26,6 +31,10 @@ class SmtpMailSenderTests(unittest.TestCase):
 
         smtp_cls.assert_called_once_with("smtp.example.com", 587, timeout=7)
         smtp.starttls.assert_called_once()
+        ctx = smtp.starttls.call_args.kwargs.get("context")
+        self.assertIsNotNone(ctx, "starttls() 不帶 context 就完全不驗憑證，冒充 relay 的人拿得到帳密")
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
         smtp.login.assert_called_once_with("bot@example.com", "secret")
         smtp.send_message.assert_called_once()
         msg = smtp.send_message.call_args.args[0]
@@ -57,6 +66,34 @@ class SmtpMailSenderTests(unittest.TestCase):
         self.assertIn("1.2.3.4", msg["Subject"])
         self.assertIn("HTTP GET /x", msg["Subject"])
         self.assertIn("path: /x", msg.get_content())
+
+
+class TlsSettingTests(unittest.TestCase):
+    def test_verify_is_default(self):
+        ctx = tls_context({})
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+
+    def test_explicit_opt_out(self):
+        ctx = tls_context({"tls_verify": False})
+        self.assertEqual(ctx.verify_mode, ssl.CERT_NONE)
+        self.assertFalse(ctx.check_hostname)
+
+    @mock.patch("honeypot.notify.smtplib.SMTP")
+    def test_server_name_used_for_certificate_check(self, smtp_cls):
+        """smtp_server 填 IP 時，憑證比對要用 tls_server_name。"""
+        smtp = smtp_cls.return_value.__enter__.return_value
+        seen = {}
+        smtp.starttls.side_effect = lambda context: seen.setdefault("host", smtp._host)
+        SmtpMailSender(dict(EMAIL_CFG, smtp_server="10.0.0.25", tls_server_name="relay.corp.local"))("s", "b")
+        smtp_cls.assert_called_once_with("10.0.0.25", 587, timeout=7)
+        self.assertEqual(seen["host"], "relay.corp.local")
+
+    def test_missing_ca_file_rejected_at_startup(self):
+        cfg = make_cfg(notify={"email": {"enabled": True, "smtp_server": "relay", "to_emails": ["a@b"],
+                                         "tls_ca_file": os.path.join(tempfile.gettempdir(), "no-such-ca.pem")}})
+        with self.assertRaises(ConfigError):
+            validate_config(cfg)
 
 
 if __name__ == "__main__":

@@ -204,10 +204,24 @@ def service_command_line(main_py: str, config: str | None) -> str:
     return " ".join(parts)
 
 
+def system_exe(name: str) -> str:
+    """System32 底下系統指令的完整路徑（sc.exe、net.exe、reg.exe、netsh.exe、icacls.exe）。
+
+    只寫 "sc.exe" 時，CreateProcess 會先找 python.exe 所在的資料夾與目前目錄；那裡要是有人放了同名檔，
+    就會以管理員身分被執行。System32 的位置問 GetSystemDirectoryW，不讀環境變數。
+    """
+    buf = ctypes.create_unicode_buffer(260)
+    try:
+        n = ctypes.windll.kernel32.GetSystemDirectoryW(buf, len(buf))
+    except (AttributeError, OSError):
+        n = 0
+    root = buf.value if 0 < n < len(buf) else r"C:\Windows\System32"
+    return os.path.join(root, name)
+
+
 def _sc(*args: str) -> int:
-    cmd = ["sc.exe", *args]
-    print("> " + " ".join(cmd))
-    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    print("> " + " ".join(["sc.exe", *args]))
+    proc = subprocess.run([system_exe("sc.exe"), *args], capture_output=True, text=True, errors="replace")
     out = (proc.stdout + proc.stderr).strip()
     if out:
         print(out)

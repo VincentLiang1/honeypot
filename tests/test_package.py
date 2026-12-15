@@ -82,5 +82,32 @@ class BumpTests(_Tmp):
             package.bump_version(self.tmp, bump=False)
 
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class BatTests(unittest.TestCase):
+    """Setup.bat / Uninstall.bat 的提權判斷（真正提權要在部署機上驗）。"""
+
+    def _lines(self, name):
+        with open(os.path.join(ROOT, name), "rb") as fh:
+            text = fh.read().decode("cp950")
+        return [line.strip() for line in text.splitlines() if not line.strip().lower().startswith("rem ")]
+
+    def test_admin_check_does_not_need_server_service(self):
+        """net session 要靠 Server 服務：精靈停用檔案分享之後它永遠失敗，.bat 就不斷用 UAC 重開自己。"""
+        for name in ("Setup.bat", "Uninstall.bat"):
+            with self.subTest(name):
+                code = "\n".join(self._lines(name)).lower()
+                self.assertNotIn(" session", code)
+                self.assertIn("fltmc.exe", code)
+
+    def test_relaunch_happens_once(self):
+        for name in ("Setup.bat", "Uninstall.bat"):
+            with self.subTest(name):
+                lines = self._lines(name)
+                self.assertTrue(any("-ArgumentList 'elevated'" in line for line in lines))
+                self.assertIn('if "%~1"=="elevated" (', lines)
+
+
 if __name__ == "__main__":
     unittest.main()

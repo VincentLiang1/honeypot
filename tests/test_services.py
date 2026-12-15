@@ -1,9 +1,12 @@
 import logging
 import socket
 import ssl
+import threading
+import time
 import unittest
+from unittest import mock
 
-from honeypot.services import HttpService, MssqlService, TlsProbeService
+from honeypot.services import GenericService, HttpService, MssqlService, TlsProbeService
 from honeypot.services.http import parse_request
 from honeypot.services.tls import parse_client_hello
 from tests.helpers import LOCAL, drain, make_cfg, make_notifier, quiet_logging, svc_cfg
@@ -259,6 +262,100 @@ class ServeErrorTests(unittest.TestCase):
         self.notifier.flush(5)
         self.assertEqual(len(self.cap.events), 1)
         self.assertIn("處理錯誤", self.cap.events[0][0].message)
+
+
+class _OneSlot(GenericService):
+    max_clients = 1
+
+
+class ListenerHardeningTests(unittest.TestCase):
+    """每條連線一條執行緒：連線數要有上限、慢慢滴的連線要有總時限、出錯不能讓監聽永久結束。"""
+
+    def setUp(self):
+        quiet_logging()
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        self.notifier, self.cap = make_notifier(make_cfg())
+        self.addCleanup(self.notifier.close)
+
+    def _start(self, svc):
+        svc.start()
+        self.addCleanup(svc.stop)
+        return svc
+
+    def _closed_quickly(self, port: int, seconds: float = 2.0) -> bool:
+        with socket.create_connection((LOCAL, port), timeout=seconds) as s:
+            try:
+                return s.recv(10) == b""
+            except ConnectionError:
+                return True
+            except socket.timeout:
+                return False
+
+    def test_over_limit_connection_dropped_without_thread(self):
+        svc = self._start(_OneSlot(svc_cfg(), self.notifier, "redis"))
+        with socket.create_connection((LOCAL, svc.port), timeout=5):      # 占住唯一的名額
+            time.sleep(0.2)
+            self.assertTrue(self._closed_quickly(svc.port), "超過上限的連線沒被立刻斷開")
+        self.assertTrue(svc.is_running())
+
+    def test_slow_drip_hits_total_deadline(self):
+        """每次都在逐次逾時之前送 1 byte：沒有總時限的話可以把一條執行緒占住好幾天。"""
+        svc = HttpService(svc_cfg(), self.notifier, {})
+        svc.client_timeout, svc.connection_deadline = 0.4, 0.6
+        self._start(svc)
+        start = time.monotonic()
+        with socket.create_connection((LOCAL, svc.port), timeout=0.2) as s:
+            while time.monotonic() - start < 3:
+                try:
+                    s.sendall(b"x")
+                    if s.recv(100) == b"":
+                        break
+                except socket.timeout:
+                    continue
+                except ConnectionError:
+                    break
+        self.assertLess(time.monotonic() - start, 2.0, "滴水連線沒有在總時限內被斷開")
+
+    def test_thread_start_failure_keeps_listening(self):
+        svc = self._start(HttpService(svc_cfg(), self.notifier, {}))
+        real_start, calls = threading.Thread.start, []
+
+        def flaky(thread):
+            if not calls:
+                calls.append(1)
+                raise RuntimeError("can't start new thread")
+            return real_start(thread)
+
+        with mock.patch.object(threading.Thread, "start", flaky):
+            self.assertTrue(self._closed_quickly(svc.port))
+        with socket.create_connection((LOCAL, svc.port), timeout=5) as s:   # 下一條要照常處理
+            s.sendall(b"GET /after HTTP/1.1\r\n\r\n")
+            drain(s)
+        self.cap.wait_events(1)
+        self.assertEqual(self.cap.events[0][0].details["path"], "/after")
+        self.assertTrue(svc.is_running())
+
+    def test_accept_error_keeps_listening(self):
+        svc = HttpService(svc_cfg(), self.notifier, {})
+        svc.accept_timeout = 0.2
+        self._start(svc)
+        real_accept, calls = socket.socket.accept, []
+
+        def flaky(sock):
+            if not calls:
+                calls.append(1)
+                raise OSError(10055, "WSAENOBUFS")
+            return real_accept(sock)
+
+        with mock.patch.object(socket.socket, "accept", flaky):
+            time.sleep(1.5)                                   # 讓監聽迴圈至少撞到一次錯誤
+            self.assertTrue(calls, "監聽迴圈沒有呼叫到 accept")
+        with socket.create_connection((LOCAL, svc.port), timeout=5) as s:
+            s.sendall(b"GET /still HTTP/1.1\r\n\r\n")
+            drain(s)
+        self.cap.wait_events(1)
+        self.assertEqual(self.cap.events[0][0].details["path"], "/still")
 
 
 if __name__ == "__main__":

@@ -32,7 +32,7 @@ from honeypot.services.base import bind_error_hint
 log = logging.getLogger("honeypot")
 
 
-def setup_logging(cfg: dict) -> None:
+def setup_logging(cfg: dict, purge: bool = True) -> None:
     fmt = logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
     root = logging.getLogger("honeypot")
     root.setLevel(logging.INFO)
@@ -47,9 +47,10 @@ def setup_logging(cfg: dict) -> None:
         root.addHandler(console)
 
     rotate = cfg["log_rotate"]   # 只取新欄位：舊版 config.json 可能還留著 max_mb / backups
-    file_handler = DailyFileHandler(cfg["log_file"], rotate["keep_days"], rotate["daily_max_mb"])
+    file_handler = DailyFileHandler(cfg["log_file"], rotate["keep_days"], rotate["daily_max_mb"], purge=purge)
     file_handler.setFormatter(fmt)
     root.addHandler(file_handler)
+    file_handler.prime()
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -144,7 +145,7 @@ def run_as_service(args: argparse.Namespace) -> int:
 
     def body(runner: winservice.ServiceRunner) -> int:
         # 服務模式沒有 stderr 可看：先用預設 log 路徑接住讀設定前的任何錯誤，讀到設定後再換成正式的
-        setup_logging(DEFAULTS)
+        setup_logging(DEFAULTS, purge=False)      # 還不知道設定的保留天數：不清舊檔
         try:
             cfg = _load(args)
         except ConfigError as exc:
@@ -168,6 +169,23 @@ def run_as_service(args: argparse.Namespace) -> int:
             print("--service 只能由 Windows 服務控制管理員啟動；要登錄服務請用 --install-service", file=sys.stderr)
             return 2
         raise
+
+
+def check_listeners(running: list[Service], dead: set[str], notifier: Notifier) -> None:
+    """監聽執行緒意外結束（不是我們叫它停的）就寄一封：服務仍是 RUNNING、heartbeat 照寄，不查的話沒人知道那個 port 不收了。"""
+    for svc in running:
+        if svc.name not in dead and not svc.is_running():
+            dead.add(svc.name)
+            log.error("[%s] 監聽執行緒意外結束，port %d 已不再接受連線", svc.name, svc.port)
+            notifier.system(f"服務 {svc.name} 停止監聽 port {svc.port}", 原因="監聽執行緒意外結束，詳見當天的 log；重啟服務可恢復")
+
+
+def check_log(notifier: Notifier) -> None:
+    """log 寫滿當天上限、或開不了檔：寫在 log 裡沒有用（寫不進去），改寄系統通知。"""
+    for handler in log.handlers:
+        if isinstance(handler, DailyFileHandler):
+            for alert in handler.take_alerts():
+                notifier.system("log 寫不進去", 說明=alert)
 
 
 def _run(
@@ -215,10 +233,13 @@ def _run(
     if on_running is not None:
         on_running()
 
+    dead: set[str] = set()
     try:
         # Windows 沒有 signal.pause()，而且不帶 timeout 的 wait 吃不到 Ctrl+C
+        check_log(notifier)
         while not stop.wait(1.0):
-            pass
+            check_listeners(running, dead, notifier)
+            check_log(notifier)
         log.info("收到停止指令，開始關閉")
     except KeyboardInterrupt:
         log.info("收到 Ctrl+C，開始關閉")

@@ -172,5 +172,35 @@ class BindFailureTests(_InTempDir):
         self.assertEqual(bind_error_hint(OSError(errno.ENOENT, "x"), "tcp", 25), "")
 
 
+class LogAlertTests(unittest.TestCase):
+    def test_log_alerts_become_system_mail(self):
+        handler = DailyFileHandler(os.path.join(tempfile.gettempdir(), "x.log"), 1, 1)
+        handler._alerts.append("今天的 log 已達 50 MB 上限")
+        entry.log.addHandler(handler)
+        self.addCleanup(entry.log.removeHandler, handler)
+        notifier = mock.Mock()
+        entry.check_log(notifier)
+        entry.check_log(notifier)
+        notifier.system.assert_called_once()
+        self.assertIn("50 MB", notifier.system.call_args.kwargs["說明"])
+
+
+class ListenerWatchTests(unittest.TestCase):
+    def test_dead_listener_reported_once(self):
+        """服務仍是 RUNNING、heartbeat 照寄：監聽執行緒死了不主動查就沒人知道。"""
+        alive = mock.Mock(is_running=mock.Mock(return_value=True), port=80)
+        alive.name = "http"
+        gone = mock.Mock(is_running=mock.Mock(return_value=False), port=445)
+        gone.name = "smb"
+        notifier = mock.Mock()
+        dead: set = set()
+        with mock.patch.object(entry.log, "error"):
+            entry.check_listeners([alive, gone], dead, notifier)
+            entry.check_listeners([alive, gone], dead, notifier)
+        notifier.system.assert_called_once()
+        self.assertIn("smb", notifier.system.call_args.args[0])
+        self.assertEqual(dead, {"smb"})
+
+
 if __name__ == "__main__":
     unittest.main()

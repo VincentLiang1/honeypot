@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import re
 import socket
 from typing import Any
 
@@ -25,11 +26,11 @@ _STATUS_TEXT = {
 
 
 def parse_request(raw: bytes) -> dict[str, Any]:
-    """只解析 request line 與 headers，body 不理。"""
+    """只解析 request line 與 headers，body 不理。只用 LF 換行的（nc、手寫的掃描器）也收。"""
     info: dict[str, Any] = {"method": "?", "path": "?", "version": "?", "headers": {}}
     text = raw.decode("latin-1")
-    head = text.split("\r\n\r\n", 1)[0]
-    lines = head.split("\r\n")
+    head = re.split(r"\r?\n\r?\n", text, maxsplit=1)[0]
+    lines = [line.rstrip("\r") for line in head.split("\n")]
     parts = lines[0].split(" ", 2) if lines and lines[0] else []
     if len(parts) >= 2:
         info["method"], info["path"] = parts[0], parts[1]

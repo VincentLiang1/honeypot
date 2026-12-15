@@ -24,11 +24,16 @@ python package.py --no-bump    :: 重做同一版，不改版本號
    heartbeat 時間，寫出 `config.json`、寄一封測試信、停掉舊服務（如果有）、自動把綁不到的 port 關掉、登錄成服務、加防火牆規則、
    啟動服務、印出最近的 log。綁不到的 port 只會在 `config.json` 裡被改成 `enabled: false`，檔案其他內容（包括留空的密碼）不動。
    445 / 139 被 Windows 檔案分享占著時會多問一題「要停用這台的檔案分享嗎」（預設不要），見下方「SMB（445 / 139）」。
+   精靈一開始會把**這個資料夾的權限鎖成只有 Administrators 與 SYSTEM**：解壓到 `C:\` 底下的資料夾預設繼承
+   「Authenticated Users：修改」，任何登入帳號都能改程式、以 LocalSystem 執行，也讀得到 `config.json` 裡的 SMTP 密碼。
+   鎖了之後看 log、改設定都要用系統管理員身分（記事本「以系統管理員身分執行」再開檔）。
 3. 之後開機自動啟動。再按一次 `Setup.bat` 可以保留或重做設定並重新登錄（會先停掉正在跑的服務再檢查 port）；
    `Uninstall.bat` 停止並移除服務（設定與 log 留著）；安裝時停用過檔案分享的話會問要不要還原。
 4. **從 0.1.x 升級**：解壓覆蓋舊資料夾後再按一次 `Setup.bat`、選「保留現有設定」。設定檔沒寫到的服務會用預設值補、預設是開的，
    所以新版多出來的 port 會自動上線，被占用的（例如 RDP 的 3389、WinRM 的 5985、本機 SMTP 的 25）會被關掉並印出來。
    0.1.6 新增 21 / 23 / 25 / 587 / 8000 / 8080 / 8443 / 9200 / 7547 / 445 / 139，主機上有跑代理、應用程式伺服器或郵件服務的要特別看一下這段輸出。
+   0.1.6 起 **STARTTLS 會驗 relay 的憑證**（以前完全不驗）：relay 用內部 CA 或自簽憑證、或 `smtp_server` 填 IP 的，
+   升級後測試信會寄不出去並印出該填什麼（`tls_ca_file`、`tls_server_name`，見「設定檔」）。
 
 不想用精靈也可以手動做，效果相同：
 
@@ -40,13 +45,17 @@ python\python.exe main.py --install-service  :: 系統管理員命令提示字�
 sc start Honeypot
 ```
 
+手動安裝時 `config.example.json` 的 smb / netbios 是開的：這台的檔案分享沒停用的話 445 / 139 綁不到，
+每次啟動會各寄一封「無法監聽」。不打算讓蜜罐接手就把這兩個的 `enabled` 改成 `false`（精靈會自己處理）。
+
 服務名稱 `Honeypot`，開機自動啟動、以 LocalSystem 執行、當掉自動重啟（5 秒、5 秒、60 秒）。
 `sc stop Honeypot` 會走正常關機流程：停服務、寄「已關閉」通知、等信寄完。
 
 離線機器注意：
 
 - **SMTP 要走 DMZ 到得了的內部 relay**，`smtp_server` 填 IP，DMZ 不一定有 DNS。
-- 服務以 LocalSystem 跑，`HONEYPOT_SMTP_PASSWORD` 要設成**系統**環境變數（不是使用者的），或直接寫在 `config.json`。
+- SMTP 密碼建議直接寫在 `config.json`：精靈鎖過權限後只有 Administrators 與 SYSTEM 讀得到。
+  也可以用環境變數 `HONEYPOT_SMTP_PASSWORD`（服務以 LocalSystem 跑，要設成**系統**環境變數），但系統環境變數本機任何帳號都讀得到。
 - 不需要 openssl、不需要憑證：443 只收 TLS ClientHello 就記錄，不握手（見下方「已知邊界」）。
 - 設定檔寫錯時服務會啟動失敗，原因在當天的 `honeypot-YYYY-MM-DD.log`。
 
@@ -114,8 +123,10 @@ python -m unittest discover -s tests -t .
 - 選「要」：把 Server 服務（`LanmanServer`）與 SMB 驅動（`srv2`）設成停用並停止，所有網卡的 NetBIOS over TCP/IP 關掉。
   代價是這台不能再分享資料夾給別人、`C$` 這類管理分享消失；遠端桌面、這台連出去存取別台不受影響。
 - 改之前的原始設定存在 `smb_backup.json`（已經有就不覆蓋）。`Uninstall.bat` 會問要不要照它還原；
-  只想還原不移除服務：系統管理員執行 `python\python.exe setup.py --restore-smb`。
+  只想還原不移除服務：系統管理員執行 `python\python.exe setup.py --restore-smb`，它會先把 smb / netbios 設成 `enabled=false`、
+  停掉蜜罐讓出 445 / 139，還原後再啟動蜜罐。任何一步失敗就印出原因、`smb_backup.json` 留著，處理後再執行一次。
 - 改完當下 port 還放不出來（驅動要重開機才卸載）時，`config.json` 裡保持開啟、精靈最後提醒重開機；重開機前服務會為它們各寄一封「無法監聽」。
+  只剩這兩個 port 可用時，服務登錄好但這次不啟動，重開機後自動啟動。重開機前再跑精靈不會再問一次，這兩個保持開啟。
 - 選「不要」：和其他被占用的 port 一樣自動關掉。
 
 ## 設定檔
@@ -123,12 +134,13 @@ python -m unittest discover -s tests -t .
 | 區塊 | 欄位 | 說明 |
 |---|---|---|
 | 頂層 | `log_file`, `state_file` | log 路徑、heartbeat 狀態檔路徑 |
-| `log_rotate` | `keep_days`, `daily_max_mb` | 保留天數（預設 1827 = 5 年，更舊的自動刪）與單日上限（預設 50 MB，超過當天不再寫入，寄信不受影響） |
+| `log_rotate` | `keep_days`, `daily_max_mb` | 保留天數（預設 1827 = 5 年，更舊的自動刪）與單日上限（預設 50 MB，超過當天不再寫入並寄一封系統通知；寄信不受影響）。當天的 log 檔開不了（唯讀、被別的程式鎖住）也會寄通知 |
 | `services.<name>` | `enabled`, `port`, `interface` | 每個服務各自開關、port、綁定介面（只支援 IPv4）；名稱見上表 |
 | `http_response` | `status`, `server_header`, `body` | HTTP 回的靜態頁 |
 | `whitelist` | 陣列 | IP 或 CIDR。名單內的來源照樣寫 log，但不寄信 |
 | `notify.cooldown_minutes` | 數字 | 同一個來源 IP 在這段時間內只寄一封，後續只寫 log。0 表示不合併 |
 | `notify.email` | SMTP 設定 | `enabled` 為 false 時完全不寄信。密碼可改用環境變數 `HONEYPOT_SMTP_PASSWORD` |
+| `notify.email` | `tls_verify`, `tls_ca_file`, `tls_server_name` | STARTTLS 預設驗憑證。內部 CA 簽的填 CA 憑證檔（PEM）；`smtp_server` 填 IP 時填憑證上的主機名；確定接受被冒充的風險才把 `tls_verify` 設 false |
 | `heartbeat` | `enabled`, `time` | 每天 `HH:MM` 後寄一封「正常運行」；已寄日期存在 `state_file`，不回寫 config |
 
 設定檔缺的欄位會用預設值補。port、白名單、時間格式、log 輪替寫錯會在啟動時直接報錯。
@@ -200,6 +212,10 @@ honeypot/
 ## 已知邊界
 
 - 只綁 IPv4。
+- 每個服務同時最多處理 256 條連線（超過的連上就斷，log 每分鐘最多記一行），每條連線最多 15 秒。
+  監聽執行緒若意外結束會寄一封「服務 X 停止監聽」，重啟服務即可恢復。
+- 事件訊息最多 200 字、每個文字欄位（path、User-Agent、SNI……）最多 300 字，超過的截斷並註明原長，
+  免得幾百個超長請求就寫滿當天的 log 上限。
 - HTTPS 不做 TLS 握手，所以拿得到 SNI 與 TLS 版本，拿不到握手之後才加密送來的 path 與 User-Agent。
 - MSSQL 只記第一包，不回 prelogin，所以拿不到帳號。
 - UDP（DNS / SNMP）沒有握手，來源 IP 可以偽造，所以冷卻以服務為鍵而不是 IP：冷卻期內同一個 port 不管多少來源都只寄一封，

@@ -127,7 +127,12 @@ class GenericService(Service):
 
         data = b""
         for _ in range(REPLY_ROUNDS + 1):
-            chunk = recv_first(client)
+            try:
+                chunk = recv_first(client)
+            except OSError:
+                if not data:
+                    raise              # 第一包就斷：由 _serve 記成連線錯誤
+                break                  # 協商完就 RST：記已經收到的那包
             if not chunk:
                 break                  # 協商完就沒下文：記協商那包，不要記成「沒送資料」
             data = chunk
