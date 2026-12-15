@@ -1,3 +1,4 @@
+import logging
 import socket
 import ssl
 import unittest
@@ -94,12 +95,14 @@ class MssqlServiceTests(unittest.TestCase):
         self.assertIn("非 TDS", self.cap.events[0][0].message)
 
 
-def _client_hello(sni: str | None = "evil.example", tls13: bool = True) -> bytes:
-    """手工組一個 ClientHello，確定性、不靠 ssl 模組。"""
+def _client_hello(sni: str | None = "evil.example", tls13: bool = True, more_names: tuple[str, ...] = ()) -> bytes:
+    """手工組一個 ClientHello，確定性、不靠 ssl 模組。more_names 接在 sni 後面（同一個 server_name 擴充）。"""
     exts = b""
     if sni is not None:
-        name = sni.encode("idna")
-        entry = b"\x00" + len(name).to_bytes(2, "big") + name
+        entry = b""
+        for n in (sni, *more_names):
+            name = n.encode("idna")
+            entry += b"\x00" + len(name).to_bytes(2, "big") + name
         payload = len(entry).to_bytes(2, "big") + entry
         exts += b"\x00\x00" + len(payload).to_bytes(2, "big") + payload
     if tls13:
@@ -124,6 +127,11 @@ class ClientHelloParseTests(unittest.TestCase):
         self.assertEqual(info["cipher_count"], 2)
         self.assertEqual(info["hello_version"], "TLS 1.2")
         self.assertEqual(info["record_version"], "TLS 1.0")
+
+    def test_first_sni_wins(self):
+        """server_name 列了多個名稱時記第一個（client 實際要連的那個），不被後面塞的蓋掉。"""
+        info = parse_client_hello(_client_hello(sni="real.example", more_names=("decoy.example",)))
+        self.assertEqual(info["sni"], "real.example")
 
     def test_without_extensions(self):
         info = parse_client_hello(_client_hello(sni=None, tls13=False))
@@ -221,6 +229,36 @@ class TlsProbeServiceTests(unittest.TestCase):
             pass
         self.cap.wait_events(1)
         self.assertIn("沒送資料", self.cap.events[0][0].message)
+
+
+class _ExplodingService(HttpService):
+    """協定解析器丟例外的情境：handle 一律炸掉。"""
+
+    def handle(self, client, addr):
+        client.recv(10)
+        raise ValueError("解析器 bug")
+
+
+class ServeErrorTests(unittest.TestCase):
+    def setUp(self):
+        quiet_logging()
+        self.notifier, self.cap = make_notifier(make_cfg())
+        self.svc = _ExplodingService(svc_cfg(), self.notifier, {"status": 200, "body": "", "server_header": "X"})
+        self.svc.start()
+        self.addCleanup(self.notifier.close)
+        self.addCleanup(self.svc.stop)
+
+    def test_parser_exception_still_logged(self):
+        """解析器炸掉的那條連線最可疑，一定要留下一個事件（而且只有一個）。"""
+        logging.disable(logging.CRITICAL)            # base 會 log.exception，測試輸出不要被 traceback 洗版
+        self.addCleanup(logging.disable, logging.NOTSET)
+        with socket.create_connection((LOCAL, self.svc.port), timeout=5) as s:
+            s.sendall(b"\x00weird")
+            drain(s)
+        self.cap.wait_events(1)
+        self.notifier.flush(5)
+        self.assertEqual(len(self.cap.events), 1)
+        self.assertIn("處理錯誤", self.cap.events[0][0].message)
 
 
 if __name__ == "__main__":

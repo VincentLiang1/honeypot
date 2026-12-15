@@ -19,7 +19,16 @@
         "winrm":       { "enabled": true, "port": 5985,  "interface": "0.0.0.0" },
         "winrm_https": { "enabled": true, "port": 5986,  "interface": "0.0.0.0" },
         "dns":         { "enabled": true, "port": 53,    "interface": "0.0.0.0" },
-        "snmp":        { "enabled": true, "port": 161,   "interface": "0.0.0.0" }
+        "snmp":        { "enabled": true, "port": 161,   "interface": "0.0.0.0" },
+        "ftp":         { "enabled": true, "port": 21,    "interface": "0.0.0.0" },
+        "telnet":      { "enabled": true, "port": 23,    "interface": "0.0.0.0" },
+        "smtp":        { "enabled": true, "port": 25,    "interface": "0.0.0.0" },
+        "submission":  { "enabled": true, "port": 587,   "interface": "0.0.0.0" },
+        "http_8080":   { "enabled": true, "port": 8080,  "interface": "0.0.0.0" },
+        "http_8000":   { "enabled": true, "port": 8000,  "interface": "0.0.0.0" },
+        "https_8443":  { "enabled": true, "port": 8443,  "interface": "0.0.0.0" },
+        "elasticsearch": { "enabled": true, "port": 9200, "interface": "0.0.0.0" },
+        "tr069":       { "enabled": true, "port": 7547,  "interface": "0.0.0.0" }
     },
     "http_response": {
         "status": 200,

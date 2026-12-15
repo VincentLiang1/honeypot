@@ -76,7 +76,18 @@ class DailyFileHandlerTests(unittest.TestCase):
         with open(daily_path(self.log_file, day.date()), "wb") as fh:
             fh.write(b"x" * 2000)
         self._handler(daily_max_mb=0.001).emit(_record(day, "重開後"))
-        self.assertNotIn("重開後", self._read(day.date()))
+        # 一個 byte 都不能再寫：連「已達上限」那行也不能再補（否則每次重啟都多寫一點）
+        with open(daily_path(self.log_file, day.date()), "rb") as fh:
+            self.assertEqual(fh.read(), b"x" * 2000)
+
+
+    def test_purge_ignores_suffixed_backups(self):
+        """檔名開頭像 log、後面多了東西的（手動備份）不是我們的 log，再舊都不刪。"""
+        for name in ("honeypot-2020-01-01.log.bak", "honeypot-2020-01-01.logx"):
+            open(os.path.join(self.tmp, name), "w").close()
+        self._handler(keep_days=3).emit(_record(dt.datetime(2026, 11, 3, 12), "x"))
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "honeypot-2020-01-01.log.bak")))
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "honeypot-2020-01-01.logx")))
 
 
 class LogRotateConfigTests(unittest.TestCase):

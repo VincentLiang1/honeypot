@@ -3,7 +3,7 @@
 
     python main.py                      # 前景執行，用 config.json，沒有就全用預設值
     python main.py -c other.json
-    python main.py --ports http=8080,https=8443,mssql=11433 --no-email   # 本機測試
+    python main.py --ports http=18080,https=18443,mssql=11433 --no-email   # 本機測試
     python main.py --install-service    # 以系統管理員執行：登錄成 Windows 服務（開機自動啟動）
     python main.py --uninstall-service
     python main.py --service            # 給 SCM 用的，不要手動跑
@@ -27,6 +27,7 @@ from honeypot.heartbeat import Heartbeat
 from honeypot.logfile import DailyFileHandler
 from honeypot.notify import Notifier
 from honeypot.services import Service, create_service
+from honeypot.services.base import bind_error_hint
 
 log = logging.getLogger("honeypot")
 
@@ -54,7 +55,7 @@ def setup_logging(cfg: dict) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=f"Honeypot {__version__}")
     parser.add_argument("-c", "--config", default="config.json", help="設定檔路徑（預設 config.json）")
-    parser.add_argument("--ports", default="", help="覆寫 port，例如 http=8080,https=8443,mssql=11433")
+    parser.add_argument("--ports", default="", help="覆寫 port，例如 http=18080,https=18443,mssql=11433")
     parser.add_argument("--no-email", action="store_true", help="這次不寄信（測試用）")
     parser.add_argument("--no-heartbeat", action="store_true", help="這次不跑 heartbeat（測試用）")
     mode = parser.add_mutually_exclusive_group()
@@ -192,8 +193,10 @@ def _run(
             running.append(svc)
         except OSError as exc:
             failed.append(f"{svc.name}:{svc.port}")
-            log.error("[%s] 無法監聽 %s:%d：%s", svc.name, svc.interface, svc.port, exc)
-            notifier.system(f"服務 {svc.name} 無法監聽 port {svc.port}", 錯誤=str(exc))
+            hint = bind_error_hint(exc, svc.proto, svc.port)
+            log.error("[%s] 無法監聽 %s:%d：%s%s", svc.name, svc.interface, svc.port, exc, f"（{hint}）" if hint else "")
+            details = {"錯誤": str(exc), "原因": hint} if hint else {"錯誤": str(exc)}
+            notifier.system(f"服務 {svc.name} 無法監聽 port {svc.port}", **details)
 
     if not running:
         notifier.system("蜜罐啟動失敗：沒有任何服務成功監聽", 失敗=", ".join(failed) or "無服務啟用")

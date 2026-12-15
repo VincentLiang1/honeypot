@@ -28,6 +28,8 @@ class HeartbeatThreadTests(unittest.TestCase):
             state_file = os.path.join(tmp, "state.json")
             notifier, cap = make_notifier(make_cfg(
                 notify={"email": {"enabled": True, "smtp_server": "x", "to_emails": ["a@b"]}}))
+            # 斷言失敗時也要收掉：通知執行緒不是 daemon，漏掉 close() 整個測試行程就卡住不結束
+            self.addCleanup(notifier.close)
             hb = Heartbeat(notifier, "09:00", state_file)
             now = dt.datetime(2026, 1, 1, 9, 30)
             self.assertTrue(hb.tick(now))

@@ -29,7 +29,8 @@ from honeypot.services.base import open_socket  # noqa: E402
 
 CONFIG_FILE = "config.json"
 FIREWALL_RULE = "Honeypot"
-BUSY_HINT = "  常見原因：IIS / http.sys 佔 80、443；SQL Server 佔 1433；WinRM 佔 5985；Hyper-V 保留區段。"
+BUSY_HINT = ("  常見原因：IIS / http.sys 佔 80、443；IIS FTP 佔 21；SMTP 服務 / Exchange 佔 25、587；SQL Server 佔 1433；\n"
+             "  WinRM 佔 5985；代理或應用程式伺服器（Tomcat、Jenkins）佔 8080、8000、8443；Hyper-V 保留區段。")
 
 
 # ---- 問答小工具 ----

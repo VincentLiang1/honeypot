@@ -20,6 +20,8 @@ SERVICE_PORTS: dict[str, int] = {
     "mongodb": 27017, "vnc": 5900,
     "ldap": 389, "ldaps": 636, "oracle": 1521, "winrm": 5985, "winrm_https": 5986,
     "dns": 53, "snmp": 161,
+    "ftp": 21, "telnet": 23, "smtp": 25, "submission": 587,
+    "http_8080": 8080, "http_8000": 8000, "https_8443": 8443, "elasticsearch": 9200, "tr069": 7547,
 }
 
 DEFAULTS: dict[str, Any] = {

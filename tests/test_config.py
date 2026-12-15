@@ -30,6 +30,19 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 load_config(path)
 
+    def test_port_range_checked(self):
+        """型別對了才走到範圍檢查：用整數考範圍這一道（上一條的字串 "80" 在型別那道就被擋了）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "c.json")
+            for port, ok in ((70000, False), (65536, False), (-1, False), (65535, True), (0, True)):
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump({"services": {"http": {"port": port}}}, fh)
+                if ok:
+                    self.assertEqual(load_config(path)["services"]["http"]["port"], port)
+                else:
+                    with self.assertRaises(ConfigError, msg=f"port {port} 應該被擋"):
+                        load_config(path)
+
     def test_bad_whitelist_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "c.json")

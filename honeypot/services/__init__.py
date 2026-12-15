@@ -40,6 +40,15 @@ CATALOG: dict[str, Entry] = {
     "winrm_https": Entry("WinRM（HTTPS）", TlsProbeService),
     "dns":         Entry("DNS", DnsService),
     "snmp":        Entry("SNMP", SnmpService),
+    "ftp":         Entry("FTP", GenericService),
+    "telnet":      Entry("Telnet", GenericService),
+    "smtp":        Entry("SMTP", GenericService),
+    "submission":  Entry("SMTP Submission", GenericService),
+    "http_8080":   Entry("HTTP（代理 / 管理介面）", HttpService),
+    "http_8000":   Entry("HTTP（開發伺服器）", HttpService),
+    "https_8443":  Entry("HTTPS（備用 port，只記 ClientHello）", TlsProbeService),
+    "elasticsearch": Entry("Elasticsearch（HTTP API）", HttpService),
+    "tr069":       Entry("TR-069 / CWMP（HTTP）", HttpService),
 }
 
 if set(CATALOG) != set(SERVICE_PORTS):

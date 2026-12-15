@@ -57,6 +57,14 @@ class NotifyTests(unittest.TestCase):
         notifier.close()
         self.assertEqual([d for _, d in cap.events], ["sent", "sent"])
 
+    def test_system_event_with_whitelisted_ip_still_mailed(self):
+        """system=True 一律跳過白名單：就算帶了白名單內的 IP也要寄。"""
+        notifier, cap = make_notifier(_mail_cfg())
+        self.addCleanup(notifier.close)
+        notifier.emit(Event(service="system", message="內網觸發", source_ip="10.1.2.3", system=True))
+        notifier.flush()
+        self.assertEqual([d for _, d in cap.events], ["sent"])
+
     def test_mail_disabled(self):
         notifier, cap = make_notifier(make_cfg())
         notifier.emit(Event(service="http", message="x", source_ip="1.2.3.4"))

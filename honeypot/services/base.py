@@ -6,6 +6,7 @@ accept / recv 迴圈裡不做任何可能阻塞的事（解析、TLS 握手、�
 
 from __future__ import annotations
 
+import errno
 import logging
 import socket
 import sys
@@ -40,6 +41,21 @@ def open_socket(kind: int, interface: str, port: int) -> socket.socket:
         sock.close()
         raise
     return sock
+
+
+def bind_error_hint(exc: OSError, proto: str, port: int) -> str:
+    """綁不到 port 的白話原因與查法；認不得的錯誤回空字串（原始錯誤訊息照樣附上）。
+
+    Windows 的錯誤字串是「一次只能用一個通訊端位址 (通訊協定/網路位址/連接埠)」這類，看不出該查什麼。
+    """
+    code = exc.errno
+    if code == errno.EADDRINUSE:
+        return f"port 已被其他程式占用，用 netstat -ano -p {proto} | findstr :{port} 查 PID"
+    if code in (errno.EACCES, getattr(errno, "WSAEACCES", errno.EACCES)):
+        return f"port 被系統保留（Hyper-V / WSL）或被拒絕，用 netsh int ipv4 show excludedportrange protocol={proto} 查"
+    if code == errno.EADDRNOTAVAIL:
+        return "interface 不是這台機器的 IPv4 位址，檢查 config.json 的 interface"
+    return ""
 
 
 def first_packet_details(data: bytes) -> dict[str, Any]:

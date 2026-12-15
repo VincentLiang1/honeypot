@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import tempfile
+import time
 import unittest
 from email.message import EmailMessage
 
@@ -13,9 +14,12 @@ from honeypot.config import DEFAULTS, SERVICE_PORTS, ConfigError, load_config, v
 from honeypot.notify import Event, clean_text
 from honeypot.services import CATALOG, create_service
 from honeypot.services.base import open_socket
-from honeypot.services.generic import MYSQL_GREETING, PG_SSL_REQUEST, PROFILES, GenericService, text_preview
+from honeypot.services.generic import (
+    MYSQL_GREETING, PG_SSL_REQUEST, PROFILES, GenericService, telnet_negotiation_only, text_preview,
+)
 from honeypot.services.udp import DnsService, SnmpService, parse_dns_question, parse_snmp
 from tests.helpers import LOCAL, drain, make_cfg, make_notifier, quiet_logging, svc_cfg
+from tests.test_services import _client_hello
 
 
 class RegistryTests(unittest.TestCase):
@@ -39,7 +43,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_unknown_service_rejected(self):
         cfg = make_cfg()
-        cfg["services"]["telnet"] = svc_cfg(23)
+        cfg["services"]["smb"] = svc_cfg(445)      # Windows 自己占著，刻意不支援
         with self.assertRaises(ConfigError):
             validate_config(cfg)
 
@@ -137,6 +141,142 @@ class GenericServiceTests(unittest.TestCase):
         ev, _ = self.cap.events[0]
         self.assertEqual(ev.service, "postgres")
         self.assertIn("user.honeytest.database.shop", ev.details["text"])
+
+
+# PuTTY 一連上送的協商：DO 抑制 go-ahead、WILL 終端機型別、WILL 終端機速度（0x20 是空白，可列印）、WILL 環境變數（0x27）
+TELNET_IAC = b"\xff\xfd\x03\xff\xfb\x18\xff\xfb\x20\xff\xfb\x27\xff\xfa\x18\x00xterm\xff\xf0"
+
+
+class BannerServiceTests(unittest.TestCase):
+    """server 先說話的新 port（FTP / Telnet / SMTP）：連上就收到 banner、回的那一行進 details.text。"""
+
+    def setUp(self):
+        quiet_logging()
+        self.notifier, self.cap = make_notifier(make_cfg())
+
+    def tearDown(self):
+        self.notifier.close()
+
+    def _start(self, name):
+        svc = GenericService(svc_cfg(), self.notifier, name)
+        svc.start()
+        self.addCleanup(svc.stop)
+        return svc
+
+    def _event(self, name, *packets, pause=0.0):
+        """連上、收 banner、逐包送出（包與包之間停 pause 秒，免得 loopback 把兩包併成一次 recv）、等事件。"""
+        svc = self._start(name)
+        with socket.create_connection((LOCAL, svc.port), timeout=5) as s:
+            banner = s.recv(200)
+            for i, packet in enumerate(packets):
+                if i:
+                    time.sleep(pause)
+                s.sendall(packet)
+            drain(s)
+        self.cap.wait_events(1)
+        self.assertEqual(len(self.cap.events), 1)
+        ev, _ = self.cap.events[0]
+        self.assertEqual(ev.service, name)
+        self.assertEqual(ev.details["port"], svc.port)
+        return banner, ev
+
+    def test_ftp_banner_then_user(self):
+        banner, ev = self._event("ftp", b"USER anonymous\r\n")
+        self.assertEqual(banner, b"220 Microsoft FTP Service\r\n")
+        self.assertIn("USER anonymous", ev.details["text"])
+        self.assertIn("FTP 連線：USER anonymous", ev.message)
+
+    def test_smtp_banner_then_ehlo(self):
+        banner, ev = self._event("smtp", b"EHLO scanner.example\r\n")
+        self.assertEqual(banner, b"220 mail.example.local ESMTP\r\n")
+        self.assertIn("EHLO scanner.example", ev.details["text"])
+
+    def test_submission_banner_then_helo(self):
+        banner, ev = self._event("submission", b"HELO bot\r\n")
+        self.assertTrue(banner.startswith(b"220 "))
+        self.assertIn("HELO bot", ev.details["text"])
+
+    def test_telnet_banner_then_username(self):
+        banner, ev = self._event("telnet", b"root\r\n")
+        self.assertEqual(banner, b"\r\nlogin: ")
+        self.assertIn("root", ev.details["text"])
+
+    def test_telnet_skips_negotiation_and_logs_username(self):
+        """PuTTY / Linux telnet 先送一包純 IAC 協商，帳號在下一包：要多收一輪，帳號才進得了 log。"""
+        _banner, ev = self._event("telnet", TELNET_IAC, b"admin\r\n", pause=0.3)
+        self.assertIn("admin", ev.details.get("text", ""))
+        self.assertIn("Telnet 連線：admin", ev.message)
+
+    def test_telnet_negotiation_then_silence_is_still_logged(self):
+        """協商完就沒下文（掃描器常見）：記下協商那包，不要記成「沒送資料」。"""
+        svc = self._start("telnet")
+        svc.client_timeout = 0.5
+        with socket.create_connection((LOCAL, svc.port), timeout=5) as s:
+            s.recv(200)
+            s.sendall(TELNET_IAC)
+            drain(s)
+        self.cap.wait_events(1)
+        ev, _ = self.cap.events[0]
+        self.assertNotIn("沒送資料", ev.message)
+        self.assertEqual(ev.details["head_hex"][:8], "ff fd 03")
+
+
+class TelnetNegotiationTests(unittest.TestCase):
+    def test_pure_negotiation(self):
+        self.assertTrue(telnet_negotiation_only(TELNET_IAC))
+        self.assertTrue(telnet_negotiation_only(b"\xff\xfc\x01"))          # WONT ECHO
+        self.assertTrue(telnet_negotiation_only(b"\xff\xf1"))               # NOP
+        self.assertTrue(telnet_negotiation_only(b"\xff\xfa\x18\x00xte"))   # 子協商被切在包尾
+
+    def test_username_present(self):
+        self.assertFalse(telnet_negotiation_only(b"root\r\n"))
+        self.assertFalse(telnet_negotiation_only(b"\xff\xfb\x18root\r\n"))   # 協商後面直接接帳號（bot 常見）
+        self.assertFalse(telnet_negotiation_only(b""))
+        self.assertFalse(telnet_negotiation_only(b"\xff"))                   # 半個 IAC 不算協商
+
+
+class HttpAliasTests(unittest.TestCase):
+    """跑 HttpService / TlsProbeService 的新 port：事件要帶自己的服務名與 port（信件主旨用服務名）。"""
+
+    def setUp(self):
+        quiet_logging()
+        self.notifier, self.cap = make_notifier(make_cfg())
+
+    def tearDown(self):
+        self.notifier.close()
+
+    def _start(self, name):
+        svc = create_service(name, svc_cfg(), self.notifier, DEFAULTS["http_response"])
+        svc.start()
+        self.addCleanup(svc.stop)
+        return svc
+
+    def test_http_ports(self):
+        for name, path in (("http_8080", "/manager/html"), ("http_8000", "/.env"),
+                           ("elasticsearch", "/_cat/indices"), ("tr069", "/tr069")):
+            with self.subTest(name=name):
+                self.cap.events.clear()
+                svc = self._start(name)
+                with socket.create_connection((LOCAL, svc.port), timeout=5) as s:
+                    s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+                    self.assertTrue(s.recv(100).startswith(b"HTTP/1.1 200"))
+                    drain(s)
+                self.cap.wait_events(1)
+                ev, _ = self.cap.events[0]
+                self.assertEqual(ev.service, name)
+                self.assertEqual(ev.details["port"], svc.port)
+                self.assertEqual(ev.message, f"HTTP GET {path}")
+
+    def test_https_8443_records_sni(self):
+        svc = self._start("https_8443")
+        with socket.create_connection((LOCAL, svc.port), timeout=5) as s:
+            s.sendall(_client_hello("admin.example"))
+            drain(s)
+        self.cap.wait_events(1)
+        ev, _ = self.cap.events[0]
+        self.assertEqual(ev.service, "https_8443")
+        self.assertEqual(ev.details["port"], svc.port)
+        self.assertEqual(ev.details["sni"], "admin.example")
 
 
 class AliasedServiceTests(unittest.TestCase):

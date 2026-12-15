@@ -1,7 +1,7 @@
 # Honeypot
 
-只用 Python 標準庫的低互動蜜罐。監聽 17 個駭客常掃的 port（HTTP、HTTPS、MSSQL、SSH、RDP、MySQL、
-Redis、DNS、SNMP……完整清單見下表），有人連進來就寫 log、寄 Email。
+只用 Python 標準庫的低互動蜜罐。監聽 26 個駭客常掃的 port（HTTP、HTTPS、MSSQL、SSH、RDP、MySQL、
+Redis、Telnet、FTP、SMTP、DNS、SNMP……完整清單見下表），有人連進來就寫 log、寄 Email。
 沒有資料庫、沒有管理網頁、沒有第三方套件、不需要憑證。
 
 設計目標：**當 Windows 服務跑在離線的 DMZ 機器上**。部署包自帶 Python，複製資料夾就能跑。
@@ -26,7 +26,8 @@ python package.py --no-bump    :: 重做同一版，不改版本號
 3. 之後開機自動啟動。再按一次 `Setup.bat` 可以保留或重做設定並重新登錄（會先停掉正在跑的服務再檢查 port）；
    `Uninstall.bat` 停止並移除服務（設定與 log 留著）。
 4. **從 0.1.x 升級**：解壓覆蓋舊資料夾後再按一次 `Setup.bat`、選「保留現有設定」。設定檔沒寫到的服務會用預設值補、預設是開的，
-   所以新版多出來的 port 會自動上線，被占用的（例如 RDP 的 3389、WinRM 的 5985）會被關掉並印出來。
+   所以新版多出來的 port 會自動上線，被占用的（例如 RDP 的 3389、WinRM 的 5985、本機 SMTP 的 25）會被關掉並印出來。
+   0.1.6 新增 21 / 23 / 25 / 587 / 8000 / 8080 / 8443 / 9200 / 7547，主機上有跑代理、應用程式伺服器或郵件服務的要特別看一下這段輸出。
 
 不想用精靈也可以手動做，效果相同：
 
@@ -48,21 +49,22 @@ sc start Honeypot
 - 不需要 openssl、不需要憑證：443 只收 TLS ClientHello 就記錄，不握手（見下方「已知邊界」）。
 - 設定檔寫錯時服務會啟動失敗，原因在當天的 `honeypot-YYYY-MM-DD.log`。
 
-Windows 沒有「低 port 要管理員」這回事，綁不上 80 / 443 / 1433 通常是這四個原因：
+Windows 沒有「低 port 要管理員」這回事，綁不上 80 / 443 / 1433 / 25 / 8080 通常是這四個原因：
 
-- **port 已被佔用**：80 / 443 常是 http.sys 或 IIS，1433 是本機 SQL Server。`netstat -ano | findstr :80` 查 PID
+- **port 已被佔用**：80 / 443 常是 http.sys 或 IIS，1433 是本機 SQL Server，21 是 IIS FTP，25 / 587 是本機 SMTP 服務或 Exchange，
+  8080 / 8000 / 8443 常是代理或應用程式伺服器（Tomcat、Jenkins）。`netstat -ano | findstr :80` 查 PID
 - **Hyper-V / WSL 保留了 port 區段**：症狀是 WinError 10013。`netsh int ipv4 show excludedportrange protocol=tcp` 查
 - **防火牆沒放行**：服務不會跳出詢問視窗。`netsh advfirewall firewall add rule name="Honeypot" dir=in action=allow program="C:\honeypot\python\python.exe"`
 - **設定檔的 interface 寫錯**
 
-綁失敗的服務會寄一封通知並寫 ERROR，其他服務照跑；全部失敗才會以 exit code 1 結束（服務模式下 SCM 會依重啟規則再試）。
+綁失敗的服務會寄一封通知並寫 ERROR（認得的錯誤會附「原因」：被占用、被系統保留、interface 寫錯，和上面的查法），其他服務照跑；全部失敗才會以 exit code 1 結束（服務模式下 SCM 會依重啟規則再試）。
 
 ## 開發機執行
 
 需要 Python 3.12 以上。
 
 ```bat
-python main.py --ports http=8080,https=8443,mssql=11433 --no-email --no-heartbeat
+python main.py --ports http=18080,https=18443,mssql=11433 --no-email --no-heartbeat
 python -m unittest discover -s tests -t .
 ```
 
@@ -88,8 +90,15 @@ python -m unittest discover -s tests -t .
 | `redis` / `mongodb` / `ldap` / `ldaps` | 6379 / 27017 / 389 / 636 | 收第一包 | 可列印文字片段、hex |
 | `dns` | 53 UDP | 收每個封包 | 查詢名稱與型別 |
 | `snmp` | 161 UDP | 收每個封包 | 版本、community string |
+| `ftp` | 21 | 送 FTP banner、收第一包 | `USER` 後面的帳號 |
+| `telnet` | 23 | 送 `login:` 提示、略過 IAC 協商、收帳號那包 | 帳號 |
+| `smtp` / `submission` | 25 / 587 | 送 SMTP banner、收第一包 | `EHLO` / `HELO` 帶的主機名 |
+| `http_8080` / `http_8000` | 8080 / 8000 | 同 HTTP | 同 HTTP |
+| `https_8443` | 8443 | 同 HTTPS | 同 HTTPS |
+| `elasticsearch` | 9200 | 同 HTTP（ES 是 HTTP API） | method、path（例如 `GET /_cat/indices`） |
+| `tr069` | 7547 | 同 HTTP（TR-069 / CWMP 走 HTTP） | method、path、User-Agent |
 
-沒加的：445 / 139 / 135（Windows 自己占著，放不出來）、21 / 23 / 25 / 587 / 8080 / 8000 / 8443（決定不開）。
+沒加的：445 / 139 / 135（Windows 自己占著，放不出來）。
 
 ## 設定檔
 
@@ -141,7 +150,7 @@ python -m unittest discover -s tests -t .
 ```
 
 SMTP 寄信只有 mock 測試，真的能不能寄到要在目標機器上確認：
-把 `notify.email.enabled` 改 true 後用高 port 前景啟動，`curl http://127.0.0.1:8080/` 一次，log 那行結尾應該是「已寄信」而不是「寄信失敗」。
+把 `notify.email.enabled` 改 true 後用高 port 前景啟動（同上面開發機那行），`curl http://127.0.0.1:18080/` 一次，log 那行結尾應該是「已寄信」而不是「寄信失敗」。
 
 Windows 服務的測試只能跑到「沒有管理員也能驗」的部分（狀態機、結構大小、非 SCM 啟動會回 1063）。
 真正的 `sc create / start / stop` 要在系統管理員的命令提示字元手動做一次。
@@ -163,7 +172,7 @@ honeypot/
   services/http.py      HTTP：解析 request、回靜態頁
   services/tls.py       HTTPS：只解析 ClientHello（SNI、版本），不握手、不需憑證
   services/mssql.py     收第一包、辨識 TDS 型別、斷線
-  services/generic.py   SSH / RDP / MySQL / Redis……：profile 表，送 banner、收第一包
+  services/generic.py   SSH / RDP / MySQL / Redis / FTP / Telnet / SMTP……：profile 表，送 banner、收第一包
   services/udp.py       DNS / SNMP（UDP）
 ```
 
