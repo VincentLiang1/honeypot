@@ -6,5 +6,6 @@ __pycache__/
 # 執行期產物
 config.json
 state.json
+smb_backup.json
 *.log
 dist/

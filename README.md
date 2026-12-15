@@ -1,6 +1,6 @@
 # Honeypot
 
-只用 Python 標準庫的低互動蜜罐。監聽 26 個駭客常掃的 port（HTTP、HTTPS、MSSQL、SSH、RDP、MySQL、
+只用 Python 標準庫的低互動蜜罐。監聽 28 個駭客常掃的 port（HTTP、HTTPS、MSSQL、SSH、RDP、SMB、MySQL、
 Redis、Telnet、FTP、SMTP、DNS、SNMP……完整清單見下表），有人連進來就寫 log、寄 Email。
 沒有資料庫、沒有管理網頁、沒有第三方套件、不需要憑證。
 
@@ -23,11 +23,12 @@ python package.py --no-bump    :: 重做同一版，不改版本號
 2. **按兩下 `Setup.bat`**。它會要求 UAC 提權，列出預設要開的全部 port 並只問「不想開哪些」，再問白名單、SMTP 伺服器與收件者、
    heartbeat 時間，寫出 `config.json`、寄一封測試信、停掉舊服務（如果有）、自動把綁不到的 port 關掉、登錄成服務、加防火牆規則、
    啟動服務、印出最近的 log。綁不到的 port 只會在 `config.json` 裡被改成 `enabled: false`，檔案其他內容（包括留空的密碼）不動。
+   445 / 139 被 Windows 檔案分享占著時會多問一題「要停用這台的檔案分享嗎」（預設不要），見下方「SMB（445 / 139）」。
 3. 之後開機自動啟動。再按一次 `Setup.bat` 可以保留或重做設定並重新登錄（會先停掉正在跑的服務再檢查 port）；
-   `Uninstall.bat` 停止並移除服務（設定與 log 留著）。
+   `Uninstall.bat` 停止並移除服務（設定與 log 留著）；安裝時停用過檔案分享的話會問要不要還原。
 4. **從 0.1.x 升級**：解壓覆蓋舊資料夾後再按一次 `Setup.bat`、選「保留現有設定」。設定檔沒寫到的服務會用預設值補、預設是開的，
    所以新版多出來的 port 會自動上線，被占用的（例如 RDP 的 3389、WinRM 的 5985、本機 SMTP 的 25）會被關掉並印出來。
-   0.1.6 新增 21 / 23 / 25 / 587 / 8000 / 8080 / 8443 / 9200 / 7547，主機上有跑代理、應用程式伺服器或郵件服務的要特別看一下這段輸出。
+   0.1.6 新增 21 / 23 / 25 / 587 / 8000 / 8080 / 8443 / 9200 / 7547 / 445 / 139，主機上有跑代理、應用程式伺服器或郵件服務的要特別看一下這段輸出。
 
 不想用精靈也可以手動做，效果相同：
 
@@ -52,7 +53,8 @@ sc start Honeypot
 Windows 沒有「低 port 要管理員」這回事，綁不上 80 / 443 / 1433 / 25 / 8080 通常是這四個原因：
 
 - **port 已被佔用**：80 / 443 常是 http.sys 或 IIS，1433 是本機 SQL Server，21 是 IIS FTP，25 / 587 是本機 SMTP 服務或 Exchange，
-  8080 / 8000 / 8443 常是代理或應用程式伺服器（Tomcat、Jenkins）。`netstat -ano | findstr :80` 查 PID
+  8080 / 8000 / 8443 常是代理或應用程式伺服器（Tomcat、Jenkins），445 / 139 是 Windows 檔案分享（見下方 SMB 一節）。
+  `netstat -ano | findstr :80` 查 PID。Windows 上被別的程式獨占時錯誤碼也可能是 10013，不一定是下一條的保留區段
 - **Hyper-V / WSL 保留了 port 區段**：症狀是 WinError 10013。`netsh int ipv4 show excludedportrange protocol=tcp` 查
 - **防火牆沒放行**：服務不會跳出詢問視窗。`netsh advfirewall firewall add rule name="Honeypot" dir=in action=allow program="C:\honeypot\python\python.exe"`
 - **設定檔的 interface 寫錯**
@@ -97,8 +99,24 @@ python -m unittest discover -s tests -t .
 | `https_8443` | 8443 | 同 HTTPS | 同 HTTPS |
 | `elasticsearch` | 9200 | 同 HTTP（ES 是 HTTP API） | method、path（例如 `GET /_cat/indices`） |
 | `tr069` | 7547 | 同 HTTP（TR-069 / CWMP 走 HTTP） | method、path、User-Agent |
+| `smb` | 445 | 收 SMB Negotiate | SMB1 / SMB2、要求的方言；只要 SMBv1 的標「只要 SMBv1」（EternalBlue 類掃描） |
+| `netbios` | 139 | 回 NetBIOS 工作階段、收 SMB Negotiate | 對方的 NetBIOS 電腦名稱，其餘同 `smb` |
 
-沒加的：445 / 139 / 135（Windows 自己占著，放不出來）。
+沒加的：135（RPC 端點對應程式，Windows 自己要用，放不出來）。
+
+主機自己要用的服務占著的 port 偵測不到是正常的，例如管理用的遠端桌面 3389：安裝精靈會自動把它關掉並印出來。
+要偵測就得把那個服務改到別的 port，這不在本程式的範圍。
+
+### SMB（445 / 139）
+
+445 / 139 平常被 Windows 自己的檔案分享占著。安裝精靈偵測到綁不上時會問「要停用這台的檔案分享嗎」（預設不要）：
+
+- 選「要」：把 Server 服務（`LanmanServer`）與 SMB 驅動（`srv2`）設成停用並停止，所有網卡的 NetBIOS over TCP/IP 關掉。
+  代價是這台不能再分享資料夾給別人、`C$` 這類管理分享消失；遠端桌面、這台連出去存取別台不受影響。
+- 改之前的原始設定存在 `smb_backup.json`（已經有就不覆蓋）。`Uninstall.bat` 會問要不要照它還原；
+  只想還原不移除服務：系統管理員執行 `python\python.exe setup.py --restore-smb`。
+- 改完當下 port 還放不出來（驅動要重開機才卸載）時，`config.json` 裡保持開啟、精靈最後提醒重開機；重開機前服務會為它們各寄一封「無法監聽」。
+- 選「不要」：和其他被占用的 port 一樣自動關掉。
 
 ## 設定檔
 
@@ -174,6 +192,7 @@ honeypot/
   services/mssql.py     收第一包、辨識 TDS 型別、斷線
   services/generic.py   SSH / RDP / MySQL / Redis / FTP / Telnet / SMTP……：profile 表，送 banner、收第一包
   services/udp.py       DNS / SNMP（UDP）
+  services/smb.py       SMB（445 / 139）：解析 NetBIOS 工作階段與 SMB1 / SMB2 Negotiate
 ```
 
 服務執行緒只負責 `notifier.emit(event)`，寄信在另一條執行緒排隊送，SMTP 慢不會卡住新連線。

@@ -43,7 +43,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_unknown_service_rejected(self):
         cfg = make_cfg()
-        cfg["services"]["smb"] = svc_cfg(445)      # Windows 自己占著，刻意不支援
+        cfg["services"]["msrpc"] = svc_cfg(135)    # RPC 端點對應程式，Windows 自己要用、刻意不支援
         with self.assertRaises(ConfigError):
             validate_config(cfg)
 

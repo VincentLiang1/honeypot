@@ -130,7 +130,7 @@ def verify(out_dir: str) -> None:
 
 
 # 驗證或試跑時在 dist 資料夾裡產生的執行期檔案，不能跟著進 zip
-RUNTIME_FILES = ("config.json", "state.json", "state.json.tmp")
+RUNTIME_FILES = ("config.json", "state.json", "state.json.tmp", "smb_backup.json")
 
 
 def _is_runtime_file(name: str) -> bool:

@@ -22,6 +22,7 @@ SERVICE_PORTS: dict[str, int] = {
     "dns": 53, "snmp": 161,
     "ftp": 21, "telnet": 23, "smtp": 25, "submission": 587,
     "http_8080": 8080, "http_8000": 8000, "https_8443": 8443, "elasticsearch": 9200, "tr069": 7547,
+    "smb": 445, "netbios": 139,     # Windows 檔案分享占著；安裝精靈會問要不要停用來讓出（setup.free_smb_ports）
 }
 
 DEFAULTS: dict[str, Any] = {

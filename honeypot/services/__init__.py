@@ -11,6 +11,7 @@ from .base import Service, UdpService
 from .generic import PROFILES, GenericService
 from .http import HttpService
 from .mssql import MssqlService
+from .smb import SmbService
 from .tls import TlsProbeService
 from .udp import DnsService, SnmpService
 
@@ -49,6 +50,8 @@ CATALOG: dict[str, Entry] = {
     "https_8443":  Entry("HTTPS（備用 port，只記 ClientHello）", TlsProbeService),
     "elasticsearch": Entry("Elasticsearch（HTTP API）", HttpService),
     "tr069":       Entry("TR-069 / CWMP（HTTP）", HttpService),
+    "smb":         Entry("SMB（要停用本機檔案分享）", SmbService),
+    "netbios":     Entry("NetBIOS 工作階段（要停用本機檔案分享）", SmbService),
 }
 
 if set(CATALOG) != set(SERVICE_PORTS):
@@ -68,5 +71,5 @@ def create_service(name: str, cfg: dict[str, Any], notifier: Notifier, http_resp
 
 __all__ = [
     "CATALOG", "Entry", "Service", "UdpService", "HttpService", "MssqlService", "TlsProbeService",
-    "GenericService", "DnsService", "SnmpService", "create_service",
+    "GenericService", "DnsService", "SnmpService", "SmbService", "create_service",
 ]
