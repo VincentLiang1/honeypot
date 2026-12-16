@@ -19,17 +19,33 @@ python package.py --no-bump    :: 重做同一版，不改版本號
 
 產出 `dist\honeypot-<版本>.zip`，裡面是 embeddable Python 加程式碼。啟動 log 的第一行會印版本，可對照 zip 檔名。帶到 DMZ 機器上：
 
-1. 解壓到固定位置，例如 `C:\honeypot`（不要放 Program Files，服務要在這裡寫 log）。
+1. 解壓到固定位置，例如 `C:\honeypot`。這台還有其他帳號能登入的話，先在系統管理員命令提示字元建好資料夾、
+   鎖好權限再解壓：直接解壓到 `C:\` 底下的資料夾，在按 `Setup.bat` 之前任何帳號都能換掉裡面的檔案，
+   精靈的權限鎖只改權限、不檢查內容。
+
+   ```bat
+   mkdir C:\honeypot
+   icacls C:\honeypot /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F
+   tar -xf honeypot-<版本>.zip -C C:\
+   C:\honeypot\Setup.bat
+   ```
+
+   這樣做的話第 2 步就是最後那行，在同一個命令提示字元裡跑（資料夾這時只有系統管理員打得開，
+   在檔案總管按兩下會跳「沒有權限」，別按「繼續」：按了那個帳號會拿到整個資料夾的完全控制）。
 2. **按兩下 `Setup.bat`**。它會要求 UAC 提權，列出預設要開的全部 port 並只問「不想開哪些」，再問白名單、SMTP 伺服器與收件者、
    heartbeat 時間，寫出 `config.json`、寄一封測試信、停掉舊服務（如果有）、自動把綁不到的 port 關掉、登錄成服務、加防火牆規則、
    啟動服務、印出最近的 log。綁不到的 port 只會在 `config.json` 裡被改成 `enabled: false`，檔案其他內容（包括留空的密碼）不動。
    445 / 139 被 Windows 檔案分享占著時會多問一題「要停用這台的檔案分享嗎」（預設不要），見下方「SMB（445 / 139）」。
-   精靈一開始會把**這個資料夾的權限鎖成只有 Administrators 與 SYSTEM**：解壓到 `C:\` 底下的資料夾預設繼承
+   精靈一開始會把**這個資料夾鎖成只有 Administrators 與 SYSTEM 能改**：解壓到 `C:\` 底下的資料夾預設繼承
    「Authenticated Users：修改」，任何登入帳號都能改程式、以 LocalSystem 執行，也讀得到 `config.json` 裡的 SMTP 密碼。
-   鎖了之後看 log、改設定都要用系統管理員身分（記事本「以系統管理員身分執行」再開檔）。
+   一般使用者只留「列出資料夾」與執行 `Setup.bat`、`Uninstall.bat`（有開 UAC 的管理員平常也是這個身分，
+   不留的話檔案總管打不開資料夾）；`config.json`、log、`smb_backup.json` 讀不到，看 log、改設定要用系統管理員身分
+   （記事本「以系統管理員身分執行」再開檔）。鎖不起來（例如資料夾在 FAT32 / exFAT 上）就不繼續安裝。
 3. 之後開機自動啟動。再按一次 `Setup.bat` 可以保留或重做設定並重新登錄（會先停掉正在跑的服務再檢查 port）；
    `Uninstall.bat` 停止並移除服務（設定與 log 留著）；安裝時停用過檔案分享的話會問要不要還原。
-4. **從 0.1.x 升級**：解壓覆蓋舊資料夾後再按一次 `Setup.bat`、選「保留現有設定」。設定檔沒寫到的服務會用預設值補、預設是開的，
+4. **從 0.1.x 升級**：解壓覆蓋舊資料夾後再按一次 `Setup.bat`、選「保留現有設定」（資料夾鎖過之後，
+   覆蓋要在系統管理員命令提示字元用上面那行 `tar` 做，接著在同一個視窗跑 `Setup.bat`：
+   覆蓋時兩個 .bat 可能被換成新檔、少了一般使用者的執行權限，精靈重新鎖一次就補回來）。設定檔沒寫到的服務會用預設值補、預設是開的，
    所以新版多出來的 port 會自動上線，被占用的（例如 RDP 的 3389、WinRM 的 5985、本機 SMTP 的 25）會被關掉並印出來。
    0.1.6 新增 21 / 23 / 25 / 587 / 8000 / 8080 / 8443 / 9200 / 7547 / 445 / 139，主機上有跑代理、應用程式伺服器或郵件服務的要特別看一下這段輸出。
    0.1.6 起 **STARTTLS 會驗 relay 的憑證**（以前完全不驗）：relay 用內部 CA 或自簽憑證、或 `smtp_server` 填 IP 的，
@@ -123,10 +139,13 @@ python -m unittest discover -s tests -t .
 - 選「要」：把 Server 服務（`LanmanServer`）與 SMB 驅動（`srv2`）設成停用並停止，所有網卡的 NetBIOS over TCP/IP 關掉。
   代價是這台不能再分享資料夾給別人、`C$` 這類管理分享消失；遠端桌面、這台連出去存取別台不受影響。
 - 改之前的原始設定存在 `smb_backup.json`（已經有就不覆蓋）。`Uninstall.bat` 會問要不要照它還原；
-  只想還原不移除服務：系統管理員執行 `python\python.exe setup.py --restore-smb`，它會先把 smb / netbios 設成 `enabled=false`、
-  停掉蜜罐讓出 445 / 139，還原後再啟動蜜罐。任何一步失敗就印出原因、`smb_backup.json` 留著，處理後再執行一次。
+  只想還原不移除服務：系統管理員執行 `python\python.exe setup.py --restore-smb`，它會先確認 `smb_backup.json` 讀得了，
+  再把 smb / netbios 設成 `enabled=false`、停掉正在跑的蜜罐讓出 445 / 139，還原後再啟動蜜罐
+  （原本就停著的不啟動；設定裡已經沒有其他服務的也不啟動，並提醒你開別的服務或移除）。
+  任何一步失敗就印出原因、`smb_backup.json` 留著，處理後再執行一次。Server 服務原本就是停用的，還原後也保持停用。
 - 改完當下 port 還放不出來（驅動要重開機才卸載）時，`config.json` 裡保持開啟、精靈最後提醒重開機；重開機前服務會為它們各寄一封「無法監聽」。
-  只剩這兩個 port 可用時，服務登錄好但這次不啟動，重開機後自動啟動。重開機前再跑精靈不會再問一次，這兩個保持開啟。
+  只剩這兩個 port 可用時，服務登錄好但這次不啟動，重開機後自動啟動。重開機前再跑精靈不會再問一次，這兩個保持開啟；
+  重開機後還被占著（例如之後才裝的網卡，NetBIOS 預設是開的）就照常再問一次。
 - 選「不要」：和其他被占用的 port 一樣自動關掉。
 
 ## 設定檔
@@ -140,7 +159,7 @@ python -m unittest discover -s tests -t .
 | `whitelist` | 陣列 | IP 或 CIDR。名單內的來源照樣寫 log，但不寄信 |
 | `notify.cooldown_minutes` | 數字 | 同一個來源 IP 在這段時間內只寄一封，後續只寫 log。0 表示不合併 |
 | `notify.email` | SMTP 設定 | `enabled` 為 false 時完全不寄信。密碼可改用環境變數 `HONEYPOT_SMTP_PASSWORD` |
-| `notify.email` | `tls_verify`, `tls_ca_file`, `tls_server_name` | STARTTLS 預設驗憑證。內部 CA 簽的填 CA 憑證檔（PEM）；`smtp_server` 填 IP 時填憑證上的主機名；確定接受被冒充的風險才把 `tls_verify` 設 false |
+| `notify.email` | `tls_verify`, `tls_ca_file`, `tls_server_name` | STARTTLS 預設驗憑證。內部 CA 簽的填 CA 憑證檔（Base-64 / PEM；Windows 匯出預設的 DER 會在啟動時被擋下）；`smtp_server` 填 IP 時填憑證上的主機名；確定接受被冒充的風險才把 `tls_verify` 設 false |
 | `heartbeat` | `enabled`, `time` | 每天 `HH:MM` 後寄一封「正常運行」；已寄日期存在 `state_file`，不回寫 config |
 
 設定檔缺的欄位會用預設值補。port、白名單、時間格式、log 輪替寫錯會在啟動時直接報錯。
@@ -215,7 +234,7 @@ honeypot/
 - 每個服務同時最多處理 256 條連線（超過的連上就斷，log 每分鐘最多記一行），每條連線最多 15 秒。
   監聽執行緒若意外結束會寄一封「服務 X 停止監聽」，重啟服務即可恢復。
 - 事件訊息最多 200 字、每個文字欄位（path、User-Agent、SNI……）最多 300 字，超過的截斷並註明原長，
-  免得幾百個超長請求就寫滿當天的 log 上限。
+  免得幾百個超長請求就寫滿當天的 log 上限。啟動、關閉這類系統通知是程式自己產生的，不截。
 - HTTPS 不做 TLS 握手，所以拿得到 SNI 與 TLS 版本，拿不到握手之後才加密送來的 path 與 User-Agent。
 - MSSQL 只記第一包，不回 prelogin，所以拿不到帳號。
 - UDP（DNS / SNMP）沒有握手，來源 IP 可以偽造，所以冷卻以服務為鍵而不是 IP：冷卻期內同一個 port 不管多少來源都只寄一封，

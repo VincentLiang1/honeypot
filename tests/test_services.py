@@ -1,6 +1,7 @@
 import logging
 import socket
 import ssl
+import struct
 import threading
 import time
 import unittest
@@ -17,7 +18,15 @@ class ParseTests(unittest.TestCase):
         info = parse_request(b"GET /a?b=1 HTTP/1.1\r\nHost: h\r\nUser-Agent: ua\r\n\r\n")
         self.assertEqual(info["method"], "GET")
         self.assertEqual(info["path"], "/a?b=1")
-        self.assertEqual(info["headers"]["User-Agent"], "ua")
+        self.assertEqual(info["headers"]["user-agent"], "ua")
+
+    def test_header_names_any_case(self):
+        """urllib 送 User-agent、reqwest / undici 全小寫：大小寫不同就記成 user_agent='-'。"""
+        for raw in (b"GET / HTTP/1.1\r\nuser-agent: reqwest/0.12\r\nhost: h\r\n\r\n",
+                    b"GET / HTTP/1.1\r\nUser-agent: Python-urllib/3.13\r\nHOST: h\r\n\r\n"):
+            headers = parse_request(raw)["headers"]
+            self.assertNotEqual(headers.get("user-agent", "-"), "-", raw)
+            self.assertEqual(headers.get("host"), "h", raw)
 
     def test_parse_garbage(self):
         info = parse_request(b"\x16\x03\x01junk")
@@ -191,6 +200,19 @@ class TlsProbeServiceTests(unittest.TestCase):
             drain(s)
         self.cap.wait_events(1)
         self.assertEqual(len(self.cap.events), 1)
+
+    def test_reset_mid_record_still_parses_what_arrived(self):
+        """record 長度說還有下文、對方卻送 RST：已收到的 ClientHello 照樣解析，不是只記 ConnectionResetError。"""
+        data = bytearray(_client_hello())
+        data[3:5] = b"\x3f\xff"                                     # 宣稱 16 KiB，實際沒送那麼多
+        s = socket.create_connection((LOCAL, self.svc.port), timeout=5)
+        s.sendall(bytes(data))
+        time.sleep(0.3)                                             # 讓 server 先收到這一段
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh", 1, 0))
+        s.close()                                                   # linger 0：送 RST
+        self.cap.wait_events(1)
+        ev, _ = self.cap.events[0]
+        self.assertEqual(ev.details.get("sni"), "evil.example", ev.message)
 
     def test_client_hello_records_sni_without_handshake(self):
         self._send(_client_hello())

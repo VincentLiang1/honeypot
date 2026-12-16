@@ -263,7 +263,44 @@ class HttpPartialRequestTests(unittest.TestCase):
 
         req = parse_request(b"GET /admin HTTP/1.0\nUser-Agent: nc\n\nbody")
         self.assertEqual((req["method"], req["path"], req["version"]), ("GET", "/admin", "HTTP/1.0"))
-        self.assertEqual(req["headers"], {"User-Agent": "nc"})
+        self.assertEqual(req["headers"], {"user-agent": "nc"})
+
+    def test_slow_header_not_rescanned(self):
+        """1 byte 1 byte 慢送不含空行的標頭：每收一塊就重掃整個 buf，一條連線就吃掉快一顆核心（舊版的 29 倍）。"""
+        from honeypot.services.base import Service
+        from honeypot.services.http import HEAD_END
+
+        class OneByte:
+            def __init__(self, data):
+                self.data = data
+
+            def recv(self, size):
+                chunk, self.data = self.data[:1], self.data[1:]
+                return chunk
+
+        class Spy:
+            scanned = 0
+
+            def search(self, buf, pos=0):
+                Spy.scanned += len(buf) - pos
+                return HEAD_END.search(buf, pos)
+
+        data = b"GET / HTTP/1.1\r\n" + b"X: y\r\n" * 500 + b"\r\n"
+        self.assertEqual(Service.recv_until(OneByte(data), Spy(), 1 << 20), data)
+        self.assertLess(Spy.scanned, 5 * len(data))
+
+    def test_lf_only_request_answered_without_waiting_for_timeout(self):
+        """只用 LF 結尾的完整請求要馬上回：等到逾時的話每條占一個名額 10 秒，每秒 26 條就把 256 個名額占滿。"""
+        svc = create_service("http_8080", svc_cfg(), self.notifier, DEFAULTS["http_response"])
+        svc.client_timeout = 30
+        svc.start()
+        self.addCleanup(svc.stop)
+        with socket.create_connection((LOCAL, svc.port), timeout=5) as s:
+            s.sendall(b"GET /admin HTTP/1.0\nUser-Agent: nc\n\n")       # 不關連線
+            s.settimeout(3)
+            self.assertTrue(s.recv(64).startswith(b"HTTP/1.1 "))
+        self.cap.wait_events(1)
+        self.assertEqual(self.cap.events[0][0].details.get("path"), "/admin")
 
     def test_unterminated_request_logged_after_timeout(self):
         svc = create_service("http_8080", svc_cfg(), self.notifier, DEFAULTS["http_response"])
@@ -454,6 +491,15 @@ class EventClipTests(unittest.TestCase):
         self.assertLessEqual(len(ev.details["path"]), MAX_FIELD + 20)
         self.assertIn("共 65536 字", ev.details["path"])            # 看得出被截過、原本多長
         self.assertEqual(ev.details["bytes"], 65536)                 # 不是文字的欄位不動
+
+    def test_system_event_not_clipped(self):
+        """「蜜罐已啟動」的監聽清單有 300 多字：截掉的正好是最後的 tr069、smb、netbios，看不出 445 / 139 有沒有接手。"""
+        from honeypot.config import SERVICE_PORTS
+
+        listening = ", ".join(f"{n}:{p}" for n, p in SERVICE_PORTS.items())
+        ev = Event(service="system", message="蜜罐已啟動", details={"監聽": listening + "\n"}, system=True)
+        self.assertTrue(ev.details["監聽"].startswith(listening))
+        self.assertNotIn("\n", ev.details["監聽"])                       # 控制字元照樣消毒
 
     def test_short_fields_untouched(self):
         ev = Event(service="http", message="HTTP GET /x", details={"path": "/x"})

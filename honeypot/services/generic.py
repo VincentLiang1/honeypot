@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..notify import Event, Notifier
-from .base import Service, first_packet_details, recv_first
+from .base import Service, first_packet_details, recv_first, recv_more
 
 TEXT_PREVIEW = 300        # details.text 最多留幾個字：sqlplus 的 TNS connect descriptor 要兩百多字才走到 USER=
 MESSAGE_PREVIEW = 60      # 事件訊息（會進信件主旨）最多帶幾個字
@@ -127,12 +127,8 @@ class GenericService(Service):
 
         data = b""
         for _ in range(REPLY_ROUNDS + 1):
-            try:
-                chunk = recv_first(client)
-            except OSError:
-                if not data:
-                    raise              # 第一包就斷：由 _serve 記成連線錯誤
-                break                  # 協商完就 RST：記已經收到的那包
+            # 第一包就斷：例外由 _serve 記成連線錯誤；之後逾時或 RST：記已經收到的那包
+            chunk = recv_more(client) if data else recv_first(client)
             if not chunk:
                 break                  # 協商完就沒下文：記協商那包，不要記成「沒送資料」
             data = chunk

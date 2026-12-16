@@ -10,6 +10,7 @@ import copy
 import ipaddress
 import json
 import os
+import ssl
 from typing import Any
 
 # 服務名稱 → 預設 port，預設 port 只有這一份。名稱必須與 honeypot/services/__init__.py 的 CATALOG 一致（services 匯入時會檢查）。
@@ -156,6 +157,13 @@ def validate_config(cfg: dict[str, Any]) -> None:
         ca_file = email.get("tls_ca_file")
         if ca_file and not os.path.isfile(ca_file):
             raise ConfigError(f"notify.email.tls_ca_file 找不到檔案：{ca_file}")
+        if ca_file:
+            try:
+                ssl.create_default_context(cafile=ca_file)
+            except ssl.SSLError as exc:
+                # Windows 憑證匯出精靈預設是 DER；不在這裡擋，要到第一次寄信才失敗
+                raise ConfigError(f"notify.email.tls_ca_file 讀不到憑證（{exc.reason or exc}）："
+                                  "要 Base-64（PEM）格式，匯出時選「Base-64 encoded X.509」") from exc
         if isinstance(email["to_emails"], str):
             email["to_emails"] = [
                 addr.strip() for addr in email["to_emails"].split(",") if addr.strip()

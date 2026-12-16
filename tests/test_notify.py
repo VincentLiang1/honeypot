@@ -1,9 +1,10 @@
 import datetime as dt
+import time
 import unittest
 
-from honeypot.notify import Event
+from honeypot.notify import Event, Notifier
 from honeypot.services.udp import DnsService
-from tests.helpers import make_cfg, make_notifier, quiet_logging, svc_cfg
+from tests.helpers import Capture, make_cfg, make_notifier, quiet_logging, svc_cfg
 
 
 def _mail_cfg(whitelist: tuple[str, ...] = ("10.0.0.0/8",), **kw) -> dict:
@@ -84,7 +85,14 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual([d for _, d in cap.events], ["failed", "sent"])
 
     def test_close_drains_queue(self):
-        notifier, cap = make_notifier(_mail_cfg())
+        cap = Capture()
+
+        def slow_sender(subject: str, body: str) -> None:
+            time.sleep(0.01)            # 寄信要時間：不等佇列送完就走的話，這裡一定看得出來（假寄信太快的話，worker 可能剛好在 close 返回前就處理完）
+            cap.mail_sender(subject, body)
+
+        notifier = Notifier(_mail_cfg(), mail_sender=slow_sender, listeners=[cap.listener])
+        notifier.start()
         for i in range(20):
             notifier.emit(Event(service="http", message=str(i), source_ip=f"9.9.9.{i}"))
         notifier.close()

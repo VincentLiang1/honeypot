@@ -17,6 +17,8 @@ from .base import Service
 log = logging.getLogger("honeypot")
 
 MAX_REQUEST_BYTES = 64 * 1024
+# 標頭結尾：照規矩是 CRLFCRLF，nc、手寫的掃描器只用 LF。收與解析共用這一個，不然只用 LF 的請求要等到逾時才記
+HEAD_END = re.compile(rb"\r?\n\r?\n")
 
 _STATUS_TEXT = {
     200: "OK", 301: "Moved Permanently", 302: "Found", 400: "Bad Request",
@@ -28,8 +30,7 @@ _STATUS_TEXT = {
 def parse_request(raw: bytes) -> dict[str, Any]:
     """只解析 request line 與 headers，body 不理。只用 LF 換行的（nc、手寫的掃描器）也收。"""
     info: dict[str, Any] = {"method": "?", "path": "?", "version": "?", "headers": {}}
-    text = raw.decode("latin-1")
-    head = re.split(r"\r?\n\r?\n", text, maxsplit=1)[0]
+    head = HEAD_END.split(raw, maxsplit=1)[0].decode("latin-1")
     lines = [line.rstrip("\r") for line in head.split("\n")]
     parts = lines[0].split(" ", 2) if lines and lines[0] else []
     if len(parts) >= 2:
@@ -39,7 +40,7 @@ def parse_request(raw: bytes) -> dict[str, Any]:
     for line in lines[1:]:
         if ":" in line:
             key, value = line.split(":", 1)
-            info["headers"][key.strip()] = value.strip()
+            info["headers"][key.strip().lower()] = value.strip()   # 標頭名稱不分大小寫：urllib 送 User-agent、reqwest 全小寫
     return info
 
 
@@ -67,7 +68,7 @@ class HttpService(Service):
         self.response = build_response(response_cfg)
 
     def handle(self, client: socket.socket, addr: tuple[str, int]) -> Event | None:
-        raw = self.recv_until(client, b"\r\n\r\n", MAX_REQUEST_BYTES)
+        raw = self.recv_until(client, HEAD_END, MAX_REQUEST_BYTES)
         if not raw:
             return self.no_data_event(addr)
 
@@ -81,6 +82,6 @@ class HttpService(Service):
             addr, f"HTTP {req['method']} {req['path']}",
             method=req["method"],
             path=req["path"],
-            user_agent=req["headers"].get("User-Agent", "-"),
-            host=req["headers"].get("Host", "-"),
+            user_agent=req["headers"].get("user-agent", "-"),
+            host=req["headers"].get("host", "-"),
         )

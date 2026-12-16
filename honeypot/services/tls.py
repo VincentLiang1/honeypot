@@ -12,7 +12,7 @@ import socket
 from typing import Any
 
 from ..notify import Event
-from .base import ByteReader, Service, first_packet_details, recv_first, recv_some
+from .base import ByteReader, Service, first_packet_details, recv_first, recv_more
 
 MAX_HELLO_BYTES = 16 * 1024         # TLS record 上限 16 KiB，再多就是在亂送
 _HTTP_METHODS = (b"GET ", b"POST ", b"HEAD ", b"PUT ", b"OPTIONS ", b"DELETE ", b"CONNECT ", b"PATCH ", b"TRACE ")
@@ -102,12 +102,9 @@ def read_tls_record(client: socket.socket) -> bytes:
     if len(data) >= 5 and data[0] == 0x16 and data[1] == 0x03:
         want = 5 + int.from_bytes(data[3:5], "big")
         while len(data) < min(want, MAX_HELLO_BYTES):
-            try:
-                chunk = recv_some(client)
-            except socket.timeout:
-                break                     # 對方只送了一半（或總時限到了）：已收到的照樣拿去解析
+            chunk = recv_more(client)
             if not chunk:
-                break
+                break                     # 對方只送了一半就停、斷線或總時限到了：已收到的照樣拿去解析
             data += chunk
     return data
 

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime
 import errno
 import getpass
@@ -21,6 +22,7 @@ import ssl
 import subprocess
 import sys
 import time
+from collections.abc import Set as AbstractSet
 
 try:
     import winreg
@@ -30,6 +32,7 @@ except ImportError:          # 非 Windows：測試照樣 import 得到這個檔
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from honeypot.config import DEFAULTS, SERVICE_PORTS, ConfigError, load_config, parse_hhmm  # noqa: E402
+from honeypot.heartbeat import save_state  # noqa: E402
 from honeypot.logfile import daily_path  # noqa: E402
 from honeypot.notify import SmtpMailSender, hostname  # noqa: E402
 from honeypot.services import CATALOG  # noqa: E402
@@ -51,9 +54,15 @@ SC_ALREADY_RUNNING = 1056                          # sc start 對已在執行的
 SERVICE_DISABLED = 4
 SMB_BACKUP = "smb_backup.json"                     # 停用前的原始設定；移除時照它還原
 
-# 資料夾權限只留這兩個。用 SID 不用名稱：群組名稱跟著系統語言變
+# 資料夾權限用 SID 不用名稱：群組名稱跟著系統語言變
 ADMINISTRATORS = "*S-1-5-32-544"
-LOCAL_SYSTEM = "*S-1-5-18"
+USERS = "*S-1-5-32-545"                            # 一般使用者：只能列出資料夾、執行底下這兩個 .bat
+USER_FILES = ("Setup.bat", "Uninstall.bat")
+# 安裝資料夾本身的整份 DACL：P = 不繼承 C:\ 的權限；Administrators（BA）、SYSTEM（SY）完全控制並往下繼承；
+# 一般使用者（BU）只有讀取與執行（0x1200a9），不帶 OICI，之後才建的 config.json、log 不給它
+FOLDER_SDDL = "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;0x1200a9;;;BU)"
+# 綁不到是因為 port 被占：10048，或被系統行程獨占的 10013。interface 錯（10049、主機名解析失敗）都不算
+PORT_TAKEN = (errno.EADDRINUSE, errno.EACCES, getattr(errno, "WSAEACCES", errno.EACCES))
 
 TLS_HINT = ("  relay 的憑證驗不過。內部 CA 簽的：把 CA 憑證（PEM）放進這個資料夾，config.json 的 notify.email.tls_ca_file 填檔名；\n"
             "  憑證上的主機名對不上（smtp_server 填 IP 時常見）：填 tls_server_name；\n"
@@ -260,15 +269,36 @@ def _bind_error(name: str, svc: dict) -> OSError | None:
 
 
 def _taken(exc: OSError | None) -> bool:
-    """綁不到是因為 port 被占（10048，或被系統行程獨占的 10013）；interface 不是本機位址（10049）不算。"""
+    """綁不到是因為 port 被占（PORT_TAKEN）；interface 不是本機位址、根本不是 IP 都不算，交給 check_ports 報。"""
     if exc is None:
         return False
-    return exc.errno not in (errno.EADDRNOTAVAIL, 10049) and getattr(exc, "winerror", None) != 10049
+    return exc.errno in PORT_TAKEN
 
 
 def run_quiet(cmd: list[str]) -> subprocess.CompletedProcess:
-    """改 Windows 系統設定（sc / net / reg）一律走這裡：測試整個換掉，開發機上的檔案分享不能被動到。"""
+    """跑系統指令（sc / net / reg / netsh / icacls）一律走這裡：測試整個換掉，開發機上的服務與檔案分享不能被動到。"""
     return subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+
+
+def proc_output(proc: subprocess.CompletedProcess) -> str:
+    return (proc.stdout + proc.stderr).strip()
+
+
+def boot_time() -> float | None:
+    """這次開機的時間（epoch 秒）；不是 Windows 回 None。"""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+
+    ticks = ctypes.windll.kernel32.GetTickCount64
+    ticks.restype = ctypes.c_uint64
+    return time.time() - ticks() / 1000
+
+
+def rebooted_since(path: str) -> bool:
+    """path 寫好之後重開機過了沒有。"""
+    boot = boot_time()
+    return boot is not None and os.path.getmtime(path) < boot
 
 
 def smb_host_state() -> dict:
@@ -305,8 +335,7 @@ def disable_smb_host() -> None:
     """停用 SMB 伺服器、所有網卡的 NetBIOS。停用前先把原始設定存到 SMB_BACKUP（已經有就不蓋，那才是最初的樣子）。"""
     state = smb_host_state()
     if not os.path.exists(SMB_BACKUP):
-        with open(SMB_BACKUP, "w", encoding="utf-8") as fh:
-            json.dump(state, fh, ensure_ascii=False, indent=2)
+        save_state(SMB_BACKUP, state)                       # 先寫暫存檔再換名：寫到一半斷電不會留下半個備份
     for name in SMB_HOST_SERVICES:
         run_quiet([_exe("sc.exe"), "config", name, "start=", "disabled"])
     run_quiet([_exe("net.exe"), "stop", "LanmanServer", "/y"])       # /y：連依賴它的服務一起停
@@ -314,6 +343,19 @@ def disable_smb_host() -> None:
         run_quiet([_exe("sc.exe"), "stop", driver])               # 停不掉就等重開機
     for iface in state["netbios"]:
         _set_netbios(iface, NETBIOS_DISABLED)
+
+
+def read_smb_backup() -> dict | None:
+    """讀 SMB_BACKUP；讀不了或格式不對回 None（已印出原因）。"""
+    try:
+        with open(SMB_BACKUP, encoding="utf-8") as fh:
+            state = json.load(fh)
+        if not isinstance(state.get("services"), dict) or not isinstance(state.get("netbios"), dict):
+            raise ValueError("缺 services 或 netbios")
+        return state
+    except (OSError, ValueError, AttributeError) as exc:
+        print(f"  {SMB_BACKUP} 讀不了（{exc}），沒有動任何設定。請照它記的原始值手動還原，或修好這個檔再執行一次。")
+        return None
 
 
 def restore_smb_host() -> bool | None:
@@ -324,13 +366,14 @@ def restore_smb_host() -> bool | None:
     """
     if not os.path.exists(SMB_BACKUP):
         return None
-    with open(SMB_BACKUP, encoding="utf-8") as fh:
-        state = json.load(fh)
+    state = read_smb_backup()
+    if state is None:
+        return False
     failures: list[str] = []
 
     def check(proc: subprocess.CompletedProcess, what: str, ok: tuple[int, ...] = (0,)) -> None:
         if proc.returncode not in ok:
-            failures.append(f"{what}（{proc.returncode}）：{(proc.stdout + proc.stderr).strip()}")
+            failures.append(f"{what}（{proc.returncode}）：{proc_output(proc)}")
 
     for name in reversed(SMB_HOST_SERVICES):                # 先還原驅動，Server 服務才起得來
         start = state["services"].get(name)
@@ -338,7 +381,8 @@ def restore_smb_host() -> bool | None:
             check(run_quiet([_exe("sc.exe"), "config", name, "start=", START_TYPES[start]]), f"{name} 啟動類型")
     for iface, value in state["netbios"].items():
         check(_set_netbios(iface, int(value)), f"{iface} 的 NetBIOS")
-    if not failures:
+    # 原本就停用的就不啟動：照原樣還原後 sc start 必回 1058，會被當成失敗、備份永遠刪不掉
+    if not failures and state["services"].get("LanmanServer") != SERVICE_DISABLED:
         check(run_quiet([_exe("sc.exe"), "start", "LanmanServer"]), "啟動 Server 服務", (0, SC_ALREADY_RUNNING))
     if failures:
         print("  還原檔案分享沒有完成：")
@@ -347,29 +391,77 @@ def restore_smb_host() -> bool | None:
         print(f"  {SMB_BACKUP} 留著，處理後再執行一次 python\\python.exe setup.py --restore-smb（系統管理員）。")
         return False
     os.remove(SMB_BACKUP)
+    print("檔案分享已還原；NetBIOS 要重開機才會完全恢復。")
     return True
 
 
+def set_dacl(path: str, sddl: str) -> int:
+    """把 path 的 DACL 整份換成 sddl；回 Win32 錯誤碼，0 是成功。
+
+    icacls 的 /inheritance:r /grant:r 只拿掉繼承來的、只取代點名的 SID：別人事先加在資料夾上的明確權限
+    （例如預先建好資料夾、加了 Everyone 完全控制）會留下來，底下 /reset 之後還會繼承它。整份換掉就沒有這個問題，
+    一個呼叫換完也沒有開放的空窗。換完 Windows 會把可繼承的部分往下套。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32")
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG)]
+    advapi.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL)]
+    advapi.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    advapi.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    se_file_object, dacl_info, protected = 1, 0x4, 0x80000000
+
+    sd = ctypes.c_void_p()
+    if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
+        return ctypes.get_last_error()
+    try:
+        present, defaulted, dacl = wintypes.BOOL(), wintypes.BOOL(), ctypes.c_void_p()
+        if not advapi.GetSecurityDescriptorDacl(sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)):
+            return ctypes.get_last_error()
+        return advapi.SetNamedSecurityInfoW(path, se_file_object, dacl_info | protected, None, None, dacl, None)
+    finally:
+        kernel.LocalFree(sd)
+
+
 def lock_folder(folder: str) -> bool:
-    """安裝資料夾只留 Administrators 與 SYSTEM：完全控制；其他帳號（含一般使用者）讀不到也改不了。
+    """安裝資料夾：Administrators 與 SYSTEM 完全控制；一般使用者只能列出資料夾、執行 Setup.bat / Uninstall.bat。
 
     解壓到 C:\\ 底下的資料夾預設繼承「Authenticated Users：修改」：任何登入帳號都能改 .py、換掉 python.exe，
     下次服務啟動就以 LocalSystem 執行；config.json 裡的 SMTP 密碼也誰都讀得到。
+
+    有開 UAC 的管理員平常用的是篩選過的 token（Administrators 只拒不准）：什麼都不給的話檔案總管打不開這個資料夾，
+    按「繼續」又會讓那個帳號拿到整個資料夾的完全控制。所以一般使用者留「列出資料夾」與兩個 .bat 的讀取執行；
+    Users 那筆不帶 (OI)(CI)，之後才建的 config.json、log、smb_backup.json 只繼承前兩筆，一般使用者讀不到。
     """
+    def failed(what: str, detail: str) -> bool:
+        print(f"  鎖定資料夾權限失敗（{what}）：{detail}")
+        print("  一般使用者可能改得到這個資料夾的程式、讀得到 config.json，所以不繼續安裝。")
+        print("  資料夾要在 NTFS 上；處理好再按一次 Setup.bat。")
+        return False
+
     icacls = _exe("icacls.exe")
-    steps = (
-        [icacls, folder, "/setowner", ADMINISTRATORS, "/T", "/C", "/Q"],    # 擁有者自己能改權限：先收回
-        [icacls, folder, "/reset", "/T", "/C", "/Q"],                        # 清掉明確指定的權限，底下全部改成繼承
-        [icacls, folder, "/inheritance:r", "/grant:r",                       # 不再繼承 C:\ 的權限，只留這兩個
-         f"{ADMINISTRATORS}:(OI)(CI)F", f"{LOCAL_SYSTEM}:(OI)(CI)F", "/Q"],
-    )
+    owner = run_quiet([icacls, folder, "/setowner", ADMINISTRATORS, "/T", "/C", "/Q"])   # 擁有者自己能改權限：先收回
+    if owner.returncode != 0:
+        return failed("改擁有者", proc_output(owner))
+    # 先把資料夾本身換好再處理底下：反過來的話中途失敗，底下會停在繼承 C:\ 權限的狀態
+    rc = set_dacl(folder, FOLDER_SDDL)
+    if rc != 0:
+        return failed("換資料夾權限", f"Windows 錯誤 {rc}")
+    steps = [[icacls, os.path.join(folder, "*"), "/reset", "/T", "/C", "/Q"]]   # 底下清掉明確指定的權限、全部改成繼承
+    steps += [[icacls, path, "/grant", f"{USERS}:(RX)", "/Q"]
+              for path in (os.path.join(folder, f) for f in USER_FILES) if os.path.exists(path)]
     for cmd in steps:
         proc = run_quiet(cmd)
         if proc.returncode != 0:
-            print(f"  鎖定資料夾權限失敗（{' '.join(cmd[2:4])}）：{(proc.stdout + proc.stderr).strip()}")
-            print("  一般使用者可能改得到這個資料夾的程式、讀得到 config.json；請手動用 icacls 處理。")
-            return False
-    print("  這個資料夾只剩 Administrators 與 SYSTEM 能存取（看 log 要用系統管理員身分）。")
+            return failed(" ".join(cmd[2:4]), proc_output(proc))
+    print("  這個資料夾只有 Administrators 與 SYSTEM 能改；一般使用者只能執行 Setup.bat / Uninstall.bat"
+          "（config.json 與 log 要用系統管理員身分看）。")
     return True
 
 
@@ -382,12 +474,13 @@ def free_smb_ports(cfg: dict) -> set[str]:
     busy = [n for n, exc in errors.items() if _taken(exc)]
     if not busy:
         return set()                                         # 綁得到，或錯在 interface（check_ports 會報）
-    if os.path.exists(SMB_BACKUP) and smb_host_state()["services"].get("LanmanServer") == SERVICE_DISABLED:
-        # 上次已經答應停用、還沒重開機：不再問（預設 N 一路按 Enter 會把它們關掉，重開機後 port 空了蜜罐卻不收）
-        section("Windows 檔案分享（445 / 139）")
+    section("Windows 檔案分享（445 / 139）")
+    if (os.path.exists(SMB_BACKUP) and smb_host_state()["services"].get("LanmanServer") == SERVICE_DISABLED
+            and not rebooted_since(SMB_BACKUP)):
+        # 上次已經答應停用、還沒重開機：不再問（預設 N 一路按 Enter 會把它們關掉，重開機後 port 空了蜜罐卻不收）。
+        # 重開機後還被占（新網卡的 NetBIOS 之類）就照常問，不然它們永遠「等重開機」
         print(f"  之前已停用這台的檔案分享（{SMB_BACKUP}），{', '.join(busy)} 要重開機才放得出來，保持開啟。")
         return set(busy)
-    section("Windows 檔案分享（445 / 139）")
     for n in busy:
         print(f"  {cfg['services'][n]['port']} {n}：{errors[n]}")
     print("445 / 139 被這台 Windows 自己的檔案分享占著。要讓蜜罐接手，得停用：")
@@ -406,7 +499,7 @@ def free_smb_ports(cfg: dict) -> set[str]:
     return pending
 
 
-def check_ports(cfg: dict, pending: set[str] = frozenset()) -> bool:  # type: ignore[assignment]
+def check_ports(cfg: dict, pending: AbstractSet[str] = frozenset()) -> bool:
     """逐個試綁；綁不到的在 config.json 關掉並告知，不再一個一個問。pending 是重開機後才放得出來的，不關。
 
     要在舊服務停掉之後才跑：還在跑的蜜罐自己就占著所有 port，會把每一個都判成「被佔用」。
@@ -438,14 +531,14 @@ def check_ports(cfg: dict, pending: set[str] = frozenset()) -> bool:  # type: ig
             busy.append(name)
     enabled = [str(svc["port"]) for svc in cfg["services"].values() if svc.get("enabled")]
     print(f"  會開的 port：{', '.join(enabled) if enabled else '（沒有）'}")
-    if not enabled_now(cfg, pending) and pending:
+    if not enabled_now(cfg, pending):
+        if not pending:
+            # 全部關掉寫回去只會讓服務下次開機以「沒有任何服務」失敗、被 SCM 一直重啟；設定檔不動
+            print(f"沒有任何 port 可用，不安裝服務；{CONFIG_FILE} 不動。")
+            print(BUSY_HINT)
+            return False
         print(f"  現在綁得到的 port 一個都沒有，只剩重開機後才放得出來的 {', '.join(sorted(pending))}：")
         print("  服務會登錄但這次不啟動，重開機後自動啟動。")
-    elif not enabled_now(cfg, pending):
-        # 全部關掉寫回去只會讓服務下次開機以「沒有任何服務」失敗、被 SCM 一直重啟；設定檔不動
-        print(f"沒有任何 port 可用，不安裝服務；{CONFIG_FILE} 不動。")
-        print(BUSY_HINT)
-        return False
     if busy:
         disable_in_config(busy)
         print(f"  綁不到的 {', '.join(busy)} 已在 {CONFIG_FILE} 設成 enabled=false。")
@@ -454,30 +547,30 @@ def check_ports(cfg: dict, pending: set[str] = frozenset()) -> bool:  # type: ig
     return True
 
 
-def enabled_now(cfg: dict, pending: set[str]) -> list[str]:
+def enabled_now(cfg: dict, pending: AbstractSet[str]) -> list[str]:
     """現在就綁得到、會開的服務（不含要重開機才放得出來的）。"""
     return [n for n, svc in cfg["services"].items() if svc.get("enabled") and n not in pending]
 
 
 def _sc_query(name: str) -> subprocess.CompletedProcess:
     """sc query 的結果；returncode 非 0 就是服務不存在。安靜地查，不像 winservice._sc 會印出來。"""
-    return subprocess.run([_exe("sc.exe"), "query", name], capture_output=True, text=True, errors="replace")
+    return run_quiet([_exe("sc.exe"), "query", name])
 
 
 def service_exists(name: str) -> bool:
     return _sc_query(name).returncode == 0
 
 
+def delete_firewall_rule() -> None:
+    run_quiet([_exe("netsh.exe"), "advfirewall", "firewall", "delete", "rule", f"name={FIREWALL_RULE}"])
+
+
 def firewall_rule(python_exe: str) -> None:
     if not ask_yes("要加 Windows 防火牆放行規則嗎（服務不會自己跳出詢問視窗）", True):
         return
-    subprocess.run([_exe("netsh.exe"), "advfirewall", "firewall", "delete", "rule", f"name={FIREWALL_RULE}"],
-                   capture_output=True)
-    proc = subprocess.run(
-        [_exe("netsh.exe"), "advfirewall", "firewall", "add", "rule", f"name={FIREWALL_RULE}",
-         "dir=in", "action=allow", f"program={python_exe}", "enable=yes"],
-        capture_output=True, text=True, errors="replace",
-    )
+    delete_firewall_rule()
+    proc = run_quiet([_exe("netsh.exe"), "advfirewall", "firewall", "add", "rule", f"name={FIREWALL_RULE}",
+                      "dir=in", "action=allow", f"program={python_exe}", "enable=yes"])
     print("防火牆規則已加入" if proc.returncode == 0 else f"加防火牆規則失敗：{proc.stdout}{proc.stderr}")
 
 
@@ -502,12 +595,22 @@ def wait_stopped(name: str, seconds: int = 90) -> bool:
     return False
 
 
+def stop_service(name: str) -> bool:
+    """sc stop 後等到 STOPPED；逾時就印出手動處理的方法、回 False。"""
+    run_quiet([_exe("sc.exe"), "stop", name])
+    print(f"等待服務 {name} 停止（要先寄完關機信，最多 90 秒）...")
+    if wait_stopped(name):
+        return True
+    print(f"服務 {name} 沒有在時間內停止，請手動 sc stop {name} 後再執行一次。")
+    return False
+
+
 def tail_log(cfg: dict, lines: int = 8) -> None:
     path = daily_path(cfg["log_file"], datetime.date.today())
     if not os.path.exists(path):
         return
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        for line in fh.readlines()[-lines:]:
+        for line in collections.deque(fh, maxlen=lines):     # 當天的 log 可能有 50 MB，不整個讀進來
             print("  " + line.rstrip())
 
 
@@ -524,7 +627,8 @@ def install(args: argparse.Namespace) -> int:
 
     if not args.config_only:
         section("資料夾權限")
-        lock_folder(os.path.dirname(os.path.abspath(__file__)))
+        if not lock_folder(os.path.dirname(os.path.abspath(__file__))):
+            return 1
 
     cfg = None
     if os.path.exists(CONFIG_FILE):
@@ -555,10 +659,7 @@ def install(args: argparse.Namespace) -> int:
         if not ask_yes(f"服務 {name} 已存在，要停掉並重新登錄嗎", True):
             return 1
         # 一定要先停：它自己占著的 port 會被下一步當成「被佔用」關掉。停掉要等它寄完關機信。
-        subprocess.run([_exe("sc.exe"), "stop", name], capture_output=True)
-        print("等待服務停止（要先寄完關機信，最多 90 秒）...")
-        if not wait_stopped(name):
-            print(f"服務 {name} 沒有在時間內停止，請手動 sc stop {name} 後再執行一次 Setup.bat。")
+        if not stop_service(name):
             return 1
 
     pending = free_smb_ports(cfg)
@@ -583,7 +684,7 @@ def install(args: argparse.Namespace) -> int:
         return 0
 
     section("啟動服務")
-    subprocess.run([_exe("sc.exe"), "start", name], capture_output=True)
+    run_quiet([_exe("sc.exe"), "start", name])
     if wait_running(name):
         print(f"服務 {name} 已啟動（開機會自動啟動）。最近的 log：")
         tail_log(cfg)
@@ -610,12 +711,10 @@ def uninstall() -> int:
         winservice.uninstall(name)
     else:
         print(f"服務 {name} 不存在，不必移除。")
-    subprocess.run([_exe("netsh.exe"), "advfirewall", "firewall", "delete", "rule", f"name={FIREWALL_RULE}"],
-                   capture_output=True)
+    delete_firewall_rule()
     if os.path.exists(SMB_BACKUP):
         if ask_yes("安裝時停用了這台的檔案分享（445 / 139），要還原嗎", True):
-            if restore_smb_host():
-                print("檔案分享已還原；NetBIOS 要重開機才會完全恢復。")
+            restore_smb_host()
         else:
             print(f"檔案分享保持停用。之後要還原：python\\python.exe setup.py --restore-smb（系統管理員）")
     print("完成。config.json 與 log 都留著沒動。")
@@ -631,26 +730,44 @@ def restore_smb() -> int:
     if not os.path.exists(SMB_BACKUP):
         print(f"沒有 {SMB_BACKUP}：安裝精靈沒有停用過這台的檔案分享，不必還原。")
         return 1
-    name = winservice.SERVICE_NAME
-    running = service_exists(name)
-    if running:
-        # 蜜罐占著 445 / 139 時 Server 服務起不來；先在設定裡關掉這兩個、停掉蜜罐，還原後再啟動
-        if os.path.exists(CONFIG_FILE):
-            disable_in_config(list(SMB_NAMES))
-            print(f"  {CONFIG_FILE} 的 smb、netbios 已設成 enabled=false。")
-        run_quiet([_exe("sc.exe"), "stop", name])
-        print("等待蜜罐服務停止（最多 90 秒）...")
-        if not wait_stopped(name):
-            print(f"服務 {name} 沒有在時間內停止，請手動 sc stop {name} 後再執行一次。")
-            return 1
-    ok = restore_smb_host()
-    if running:
-        run_quiet([_exe("sc.exe"), "start", name])
-        print("蜜罐服務已重新啟動（不再監聽 445 / 139）。")
-    if not ok:
+    if read_smb_backup() is None:                            # 先確定還原得了，再去動設定與服務
         return 1
-    print("檔案分享已還原；NetBIOS 要重開機才會完全恢復。")
-    return 0
+    name = winservice.SERVICE_NAME
+    was_running = "RUNNING" in _sc_query(name).stdout       # 管理員自己停掉的，還原完也不要幫他啟動
+    registered = service_exists(name)
+    if registered and os.path.exists(CONFIG_FILE):
+        # 蜜罐占著 445 / 139 時 Server 服務起不來；先在設定裡關掉這兩個、停掉蜜罐，還原後再啟動
+        disable_in_config(list(SMB_NAMES))
+        print(f"  {CONFIG_FILE} 的 smb、netbios 已設成 enabled=false。")
+    if was_running and not stop_service(name):
+        return 1
+    ok = restore_smb_host()
+    if registered and not services_left():
+        # 只開 smb / netbios 的設定：啟動只會「沒有任何服務成功監聽」、被 SCM 每 60 秒重啟一次、每輪寄一封信。
+        # 原本停著的也要說：它是開機自動啟動，下次開機就開始這樣
+        print(f"{CONFIG_FILE} 裡已經沒有其他啟用的服務，蜜罐不啟動。")
+        print("  它仍是開機自動啟動、開機後會啟動失敗：要繼續用就在 config.json 開別的服務，不用了就按 Uninstall.bat 移除。")
+    elif was_running:
+        ok = restart_honeypot(name) and ok
+    return 0 if ok else 1
+
+
+def services_left() -> list[str]:
+    """config.json 裡還開著的服務（讀不了就當作沒有）。"""
+    try:
+        return enabled_now(load_config(CONFIG_FILE), set())
+    except ConfigError:
+        return []
+
+
+def restart_honeypot(name: str) -> bool:
+    """--restore-smb 之後把原本在跑的蜜罐啟動回來；沒起來就說，不要印「已重新啟動」。"""
+    run_quiet([_exe("sc.exe"), "start", name])
+    if wait_running(name):
+        print("蜜罐服務已重新啟動（不再監聽 445 / 139）。")
+        return True
+    print(f"蜜罐服務沒有重新啟動，請看 log，或手動 sc start {name}。")
+    return False
 
 
 def main() -> int:

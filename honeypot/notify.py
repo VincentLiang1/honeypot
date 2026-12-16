@@ -62,7 +62,12 @@ class Event:
     def __post_init__(self) -> None:
         # 攻擊者的 byte 只在這一處消毒：Event 一建好就是乾淨的，之後的 log、主旨、內文都不必再防。
         # details 重建成新 dict，不改呼叫端傳進來的那份。
-        # 長度也在這裡統一截：64 KiB 的 path 一條就是上百 KB 的 log
+        # 長度也在這裡統一截：64 KiB 的 path 一條就是上百 KB 的 log。
+        # 系統事件的內容是程式自己產生的，不截：28 個服務的監聽清單有 300 多字，截掉就看不出 445 / 139 有沒有接手
+        if self.system:
+            self.message = clean_text(self.message)
+            self.details = {k: clean_text(v) if isinstance(v, str) else v for k, v in self.details.items()}
+            return
         self.message = clip(clean_text(self.message), MAX_MESSAGE)
         self.details = {k: clip(clean_text(v), MAX_FIELD) if isinstance(v, str) else v for k, v in self.details.items()}
 
@@ -89,7 +94,11 @@ def tls_context(email_cfg: dict[str, Any]) -> ssl.SSLContext:
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         return ctx
-    return ssl.create_default_context(cafile=email_cfg.get("tls_ca_file") or None)
+    ctx = ssl.create_default_context(cafile=email_cfg.get("tls_ca_file") or None)
+    # Python 3.13 起預設開 X509 嚴格檢查：內部 CA 的 basicConstraints 沒標 critical、leaf 沒有 AKI 就驗不過，
+    # 照提示填了 tls_ca_file 還是寄不出信。鏈與主機名照驗，只關掉這些格式細節
+    ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    return ctx
 
 
 class SmtpMailSender:

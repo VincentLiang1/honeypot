@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import errno
 import logging
+import re
 import socket
 import sys
 import threading
@@ -19,6 +20,7 @@ from ..notify import Event, Notifier
 log = logging.getLogger("honeypot")
 
 HEX_BYTES = 32              # 事件的 head_hex 記前幾個 byte
+END_LOOKBACK = 3            # recv_until 的結尾最長 4 byte（\r\n\r\n）：可能跨在上一塊的最後 3 個 byte
 WARN_INTERVAL = 60.0        # 拒絕連線、accept 失敗這類警告，同一個服務幾秒最多寫一行（洪水時不能把 log 灌滿）
 
 # 每條連線一條執行緒：記下這條連線的總截止時間，所有 recv 都先看它（逐次逾時擋不住每 9 秒送 1 byte 的滴水連線）
@@ -88,6 +90,17 @@ def recv_first(client: socket.socket) -> bytes:
     try:
         return recv_some(client)
     except socket.timeout:
+        return b""
+
+
+def recv_more(client: socket.socket) -> bytes:
+    """手上已經有資料之後的續收：逾時、被重設都當成對方送完了（回 b""），已收到的照樣拿去記。
+
+    只有第一次收可以丟例外（由 _serve 記成連線錯誤）；之後的失敗一律走這裡，各服務不要自己再接一次。
+    """
+    try:
+        return recv_some(client)
+    except OSError:
         return b""
 
 
@@ -251,10 +264,7 @@ class Service:
             log.exception("[%s] 處理 %s:%d 時發生錯誤", self.name, addr[0], addr[1])
             event = self.event(addr, f"連線 {self.name} port {self.port}（處理錯誤：{exc}）")
         finally:
-            try:
-                client.close()
-            except OSError:
-                pass
+            self._close(client)
         if event is not None:
             self.notifier.emit(event)
 
@@ -274,23 +284,23 @@ class Service:
         return self.event(addr, f"連線 {self.name} port {self.port} 但沒送資料")
 
     @staticmethod
-    def recv_until(client: socket.socket, marker: bytes, limit: int) -> bytes:
-        """收到 marker 或滿 limit bytes 或對方關閉為止。
+    def recv_until(client: socket.socket, end: re.Pattern[bytes], limit: int) -> bytes:
+        """收到符合 end 的結尾、或滿 limit bytes、或對方關閉為止。
 
         已經收到一些、之後逾時或被重設：回傳收到的部分（沒照規矩結尾的請求也要記下內容）；
         一個 byte 都沒收到就照樣丟出例外，由 _serve 記成逾時。
         """
         buf = b""
-        while marker not in buf and len(buf) < limit:
-            try:
-                chunk = recv_some(client)
-            except OSError:
-                if not buf:
-                    raise
-                break
+        while len(buf) < limit:
+            chunk = recv_more(client) if buf else recv_some(client)
             if not chunk:
                 break
+            # 只從新收到的那段往前退 END_LOOKBACK 個 byte 找：每次都重掃整個 buf 的話，
+            # 1 byte 1 byte 慢送 64 KiB 的標頭就讓一條連線吃掉快一顆核心
+            start = max(0, len(buf) - END_LOOKBACK)
             buf += chunk
+            if end.search(buf, start):
+                break
         return buf
 
 
@@ -313,7 +323,7 @@ class UdpService(Service):
                     break
                 # 這個 socket 從不 sendto，不會有 ICMP 造成的 ConnectionResetError；會走到這裡的是真的出事
                 # （例如洪水下的 WSAENOBUFS）。記一行、歇一拍再收：不無聲空轉，也不讓監聽就此死掉。
-                log.warning("[%s] recvfrom 失敗：%s，%.0f 秒後重試", self.name, exc, self.accept_timeout)
+                self._warn(f"recvfrom 失敗：{exc}，{self.accept_timeout:.0f} 秒後重試")
                 self._stop.wait(self.accept_timeout)
                 continue
             try:

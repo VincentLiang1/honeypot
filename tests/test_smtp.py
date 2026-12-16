@@ -89,6 +89,22 @@ class TlsSettingTests(unittest.TestCase):
         smtp_cls.assert_called_once_with("10.0.0.25", 587, timeout=7)
         self.assertEqual(seen["host"], "relay.corp.local")
 
+    def test_strict_x509_off(self):
+        """Python 3.13 預設的 X509 嚴格檢查會拒絕很多內部 CA（basicConstraints 沒標 critical），照提示填 CA 仍寄不出信。"""
+        ctx = tls_context({})
+        self.assertFalse(ctx.verify_flags & ssl.VERIFY_X509_STRICT)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+
+    def test_der_ca_file_rejected_at_startup(self):
+        """Windows 憑證匯出精靈預設存 DER：啟動時就要說「要 PEM」，不是等到第一封告警寄不出去。"""
+        with tempfile.NamedTemporaryFile("wb", suffix=".cer", delete=False) as fh:
+            fh.write(b"\x30\x82\x01\x0a" + bytes(266))                 # DER 的 SEQUENCE 開頭，不是 PEM
+        self.addCleanup(os.remove, fh.name)
+        cfg = make_cfg(notify={"email": {"enabled": True, "smtp_server": "relay", "to_emails": ["a@b"],
+                                         "tls_ca_file": fh.name}})
+        with self.assertRaisesRegex(ConfigError, "PEM"):
+            validate_config(cfg)
+
     def test_missing_ca_file_rejected_at_startup(self):
         cfg = make_cfg(notify={"email": {"enabled": True, "smtp_server": "relay", "to_emails": ["a@b"],
                                          "tls_ca_file": os.path.join(tempfile.gettempdir(), "no-such-ca.pem")}})
