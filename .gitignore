@@ -8,4 +8,5 @@ config.json
 state.json
 smb_backup.json
 *.log
+logs/
 dist/

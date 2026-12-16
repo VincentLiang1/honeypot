@@ -39,8 +39,13 @@ python package.py --no-bump    :: 重做同一版，不改版本號
    精靈一開始會把**這個資料夾鎖成只有 Administrators 與 SYSTEM 能改**：解壓到 `C:\` 底下的資料夾預設繼承
    「Authenticated Users：修改」，任何登入帳號都能改程式、以 LocalSystem 執行，也讀得到 `config.json` 裡的 SMTP 密碼。
    一般使用者只留「列出資料夾」與執行 `Setup.bat`、`Uninstall.bat`（有開 UAC 的管理員平常也是這個身分，
-   不留的話檔案總管打不開資料夾）；`config.json`、log、`smb_backup.json` 讀不到，看 log、改設定要用系統管理員身分
-   （記事本「以系統管理員身分執行」再開檔）。鎖不起來（例如資料夾在 FAT32 / exFAT 上）就不繼續安裝。
+   不留的話檔案總管打不開資料夾）；`config.json`、`smb_backup.json` 讀不到，改設定要用系統管理員身分
+   （記事本「以系統管理員身分執行」再開檔）。log 寫在 `logs` 資料夾，那裡一般使用者**唯讀**，平常不必提權就能看；
+   log 裡沒有 SMTP 密碼，但有攻擊來源與它們送來的內容，這台任何能登入的帳號都看得到。
+   取捨：讀得到 log 的帳號也能開著當天的檔不放、對它加鎖，讓服務寫不進去（服務會寄「寫不進 log」的系統通知，
+   沒被冷卻、白名單擋下的事件照樣寄信）。有開 UAC 的管理員平常就是一般使用者身分，要不提權就能看 log 只能這樣開；
+   蜜罐主機應該是專用機、只有管理員能登入。`logs` 若事先被放成連結（junction）或檔案，精靈會拒絕安裝。
+   鎖不起來（例如資料夾在 FAT32 / exFAT 上）就不繼續安裝。
 3. 之後開機自動啟動。再按一次 `Setup.bat` 可以保留或重做設定並重新登錄（會先停掉正在跑的服務再檢查 port）；
    `Uninstall.bat` 停止並移除服務（設定與 log 留著）；安裝時停用過檔案分享的話會問要不要還原。
 4. **從 0.1.x 升級**：解壓覆蓋舊資料夾後再按一次 `Setup.bat`、選「保留現有設定」（資料夾鎖過之後，
@@ -50,6 +55,8 @@ python package.py --no-bump    :: 重做同一版，不改版本號
    0.1.6 新增 21 / 23 / 25 / 587 / 8000 / 8080 / 8443 / 9200 / 7547 / 445 / 139，主機上有跑代理、應用程式伺服器或郵件服務的要特別看一下這段輸出。
    0.1.6 起 **STARTTLS 會驗 relay 的憑證**（以前完全不驗）：relay 用內部 CA 或自簽憑證、或 `smtp_server` 填 IP 的，
    升級後測試信會寄不出去並印出該填什麼（`tls_ca_file`、`tls_server_name`，見「設定檔」）。
+   0.1.8 起 **log 改寫到 `logs` 資料夾**（一般使用者可讀）：保留現有設定時，`log_file` 還是舊預設 `honeypot.log` 的，
+   精靈只改這一欄成 `logs/honeypot.log`；自己指定過路徑的不動。之前的 log 留在資料夾根目錄，要用系統管理員身分看，也不會被自動清理。
 
 不想用精靈也可以手動做，效果相同：
 
@@ -73,7 +80,7 @@ sc start Honeypot
 - SMTP 密碼建議直接寫在 `config.json`：精靈鎖過權限後只有 Administrators 與 SYSTEM 讀得到。
   也可以用環境變數 `HONEYPOT_SMTP_PASSWORD`（服務以 LocalSystem 跑，要設成**系統**環境變數），但系統環境變數本機任何帳號都讀得到。
 - 不需要 openssl、不需要憑證：443 只收 TLS ClientHello 就記錄，不握手（見下方「已知邊界」）。
-- 設定檔寫錯時服務會啟動失敗，原因在當天的 `honeypot-YYYY-MM-DD.log`。
+- 設定檔寫錯時服務會啟動失敗，原因在當天的 `logs\honeypot-YYYY-MM-DD.log`。
 
 Windows 沒有「低 port 要管理員」這回事，綁不上 80 / 443 / 1433 / 25 / 8080 通常是這四個原因：
 
@@ -181,7 +188,7 @@ python -m unittest discover -s tests -t .
 
 ## log 格式
 
-一天一個檔：`log_file` 設 `honeypot.log` 時，實際檔名是 `honeypot-2026-11-01.log`。清理依檔名的日期判斷，舊版留下的 `honeypot.log`、`honeypot.log.1` 等不會被動到，要自己刪。
+一天一個檔：`log_file` 預設 `logs/honeypot.log`，實際檔名是 `logs\honeypot-2026-11-01.log`。清理依檔名的日期判斷，舊版留下的 `honeypot.log`、`honeypot.log.1` 等不會被動到，要自己刪。
 
 ```
 [2026-11-01 14:03:12] [WARNING] [http] [1.2.3.4:51234] HTTP GET /probe | method='GET' path='/probe' user_agent='curl/8.0' host='x' port=80 (已寄信)

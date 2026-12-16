@@ -480,22 +480,59 @@ class LockFolderTests(unittest.TestCase):
         self.commands.append(["set_dacl", path, sddl])
         return 5 if self._failed_now() else 0
 
-    def _lock(self):
+    def _lock(self, prepare_logs=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.folder = tmp.name
         for name in ("Setup.bat", "Uninstall.bat"):
             open(os.path.join(self.folder, name), "w").close()
+        if prepare_logs:
+            prepare_logs(os.path.join(self.folder, "logs"))
         with contextlib.redirect_stdout(io.StringIO()):
             return self.setup.lock_folder(self.folder)
+
+    def test_logs_junction_refused(self):
+        """解壓到上鎖之間有人放了 logs junction：SYSTEM 的 log 會寫進他的資料夾，set_dacl 也只改到連結本身。"""
+        import _winapi
+
+        target = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, target, True)
+
+        def junction(path):
+            _winapi.CreateJunction(target, path)
+            self.addCleanup(os.rmdir, path)          # 先拿掉連結，暫存資料夾的清理才不會跟過去
+
+        self.assertFalse(self._lock(junction))
+        self.assertEqual([c[0] for c in self.commands], ["icacls.exe", "set_dacl"])   # 換完根目錄就停
+        self.assertEqual(os.listdir(target), [])
+
+    def test_logs_file_refused(self):
+        """logs 是個檔案：makedirs 會直接丟例外，精靈噴 traceback。"""
+        self.assertFalse(self._lock(lambda path: open(path, "w").close()))
+        self.assertEqual(len(self.commands), 2)
 
     def test_only_admins_and_system(self):
         self.assertTrue(self._lock())
         self.assertIn(["/setowner", "*S-1-5-32-544"], [c[2:4] for c in self.commands])   # 擁有者能自己改權限：先收回
         dacl = [c for c in self.commands if c[0] == "set_dacl"]
-        self.assertEqual([c[1] for c in dacl], [self.folder])
-        # P：不繼承 C 槽根目錄的「Authenticated Users：修改」；一般使用者那筆不帶 OICI，之後才建的 config.json、log 不給它讀
+        self.assertEqual([c[1] for c in dacl], [self.folder, os.path.join(self.folder, "logs")])
+        # P：不繼承 C 槽根目錄的「Authenticated Users：修改」；一般使用者那筆不帶 OICI，之後才建的 config.json 不給它讀
         self.assertEqual(dacl[0][2], "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;0x1200a9;;;BU)")
+
+    def test_users_can_read_logs(self):
+        """log 在 logs 資料夾：一般使用者唯讀、往下繼承（每天新建的檔也讀得到），寫不了、改不了。"""
+        self.assertTrue(self._lock())
+        logs = os.path.join(self.folder, "logs")
+        self.assertTrue(os.path.isdir(logs))
+        dacl = [c for c in self.commands if c[0] == "set_dacl" and c[1] == logs]
+        self.assertEqual(dacl, [["set_dacl", logs, "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FR;;;BU)"]])
+
+    def test_logs_opened_after_children_reset(self):
+        """先開 logs 再 /reset 底下的話，/reset 會把 logs 改回只繼承上層：一般使用者又讀不到。"""
+        self._lock()
+        reset = next(i for i, c in enumerate(self.commands) if "/reset" in c)
+        logs = next(i for i, c in enumerate(self.commands) if c[0] == "set_dacl" and c[1].endswith("logs"))
+        self.assertLess(reset, logs)
 
     def test_users_can_run_the_two_bat_files_only(self):
         """有開 UAC 的管理員在檔案總管打不開資料夾就按不到 Uninstall.bat；按「繼續」又會讓該帳號拿到完全控制。"""
@@ -524,11 +561,71 @@ class LockFolderTests(unittest.TestCase):
             self.assertEqual(self.setup.install(argparse.Namespace(config_only=False)), 1)
 
     def test_failure_reported(self):
-        for at in range(3):
+        for at in range(6):      # 擁有者、資料夾、/reset、兩個 .bat、logs
             with self.subTest(fail_at=at):
                 self.commands, self.fail_at = [], at
                 self.assertFalse(self._lock())
                 self.assertEqual(len(self.commands), at + 1)        # 失敗就停，不再往下做
+
+
+class MoveLogTests(unittest.TestCase):
+    """保留現有設定時，舊預設的 log_file（寫在根目錄、一般使用者讀不到）改到 logs 底下，只改這一欄。"""
+
+    def setUp(self):
+        import setup
+
+        self.setup = setup
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(setattr, setup, "CONFIG_FILE", setup.CONFIG_FILE)
+        setup.CONFIG_FILE = os.path.join(tmp.name, "config.json")
+
+    def _move(self, raw: dict) -> tuple[bool, dict]:
+        with open(self.setup.CONFIG_FILE, "w", encoding="utf-8") as fh:
+            json.dump(raw, fh)
+        with contextlib.redirect_stdout(io.StringIO()):
+            moved = self.setup.move_log_to_logs_dir()
+        with open(self.setup.CONFIG_FILE, encoding="utf-8") as fh:
+            return moved, json.load(fh)
+
+    def test_old_default_moved_rest_untouched(self):
+        raw = {"log_file": "honeypot.log", "notify": {"email": {"password": ""}}, "custom": 1}
+        moved, after = self._move(raw)
+        self.assertTrue(moved)
+        self.assertEqual(after, {**raw, "log_file": "logs/honeypot.log"})   # 沒有 DEFAULTS 補出來的欄位落地
+
+    def test_own_path_left_alone(self):
+        for raw in ({"log_file": "D:/hp/honeypot.log"}, {"services": {}}):
+            with self.subTest(raw=raw):
+                self.assertEqual(self._move(raw), (False, raw))
+
+    def test_install_moves_when_keeping_config(self):
+        """選「保留現有設定」那條路要真的呼叫到：不然升級上來的永遠寫在根目錄。"""
+        from honeypot import winservice
+
+        with open(self.setup.CONFIG_FILE, "w", encoding="utf-8") as fh:
+            json.dump({"log_file": "honeypot.log"}, fh)
+        with mock.patch.object(winservice, "is_admin", return_value=True), \
+                mock.patch.object(self.setup, "lock_folder", return_value=True), \
+                mock.patch.object(self.setup, "ask_yes", return_value=True), \
+                mock.patch.object(self.setup, "test_mail", return_value=False) as test_mail, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.setup.install(argparse.Namespace(config_only=False))
+        with open(self.setup.CONFIG_FILE, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["log_file"], "logs/honeypot.log")
+        # 搬完要重新載入：不然後面印最近的 log 還在讀根目錄的舊檔
+        self.assertEqual(test_mail.call_args.args[0]["log_file"], "logs/honeypot.log")
+
+    def test_config_only_does_not_move(self):
+        """--config-only 不鎖資料夾、不建 logs：設定先不動，等真的安裝時再搬。"""
+        with open(self.setup.CONFIG_FILE, "w", encoding="utf-8") as fh:
+            json.dump({"log_file": "honeypot.log"}, fh)
+        with mock.patch.object(self.setup, "ask_yes", return_value=True), \
+                mock.patch.object(self.setup, "test_mail", return_value=False), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.setup.install(argparse.Namespace(config_only=True))
+        with open(self.setup.CONFIG_FILE, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["log_file"], "honeypot.log")
 
 
 @WINDOWS_ONLY
@@ -546,6 +643,17 @@ class SetDaclTests(unittest.TestCase):
         self.assertIn(";;;BU)", _dacl_sddl(tmp))
         self.assertEqual(setup.set_dacl(tmp, "D:P(A;OICI;FA;;;WD)"), 0)
         self.assertNotIn(";;;BU)", _dacl_sddl(tmp))
+
+    def test_existing_files_inherit(self):
+        """logs 裡已經有的 log 也要拿到唯讀：換掉資料夾的 DACL 時，可繼承的部分要套到底下現有的檔。"""
+        import setup
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        old_log = os.path.join(tmp, "honeypot-2026-12-16.log")
+        open(old_log, "w").close()
+        self.assertEqual(setup.set_dacl(tmp, "D:P(A;OICI;FA;;;WD)(A;OICI;FR;;;BU)"), 0)
+        self.assertIn("(A;ID;FR;;;BU)", _dacl_sddl(old_log))
 
 
 def _dacl_sddl(path: str) -> str:

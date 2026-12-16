@@ -27,7 +27,7 @@ SERVICE_PORTS: dict[str, int] = {
 }
 
 DEFAULTS: dict[str, Any] = {
-    "log_file": "honeypot.log",
+    "log_file": "logs/honeypot.log",
     # 一天一個檔；1827 天 = 5 年（含閏日），更舊的自動刪；單日上限防被大量掃描時寫滿磁碟（2026-11-03 指定）
     "log_rotate": {"keep_days": 1827, "daily_max_mb": 50},
     "state_file": "state.json",

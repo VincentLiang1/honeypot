@@ -19,6 +19,7 @@ import getpass
 import json
 import os
 import ssl
+import stat
 import subprocess
 import sys
 import time
@@ -61,6 +62,11 @@ USER_FILES = ("Setup.bat", "Uninstall.bat")
 # 安裝資料夾本身的整份 DACL：P = 不繼承 C:\ 的權限；Administrators（BA）、SYSTEM（SY）完全控制並往下繼承；
 # 一般使用者（BU）只有讀取與執行（0x1200a9），不帶 OICI，之後才建的 config.json、log 不給它
 FOLDER_SDDL = "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;0x1200a9;;;BU)"
+# log 資料夾：一般使用者唯讀（FR），帶 OICI 讓每天新建的 log 都繼承；平常不必提權就看得到 log。
+# log 裡沒有 SMTP 密碼（只在登入時用），有的是攻擊來源與它們送來的內容
+LOG_DIR = "logs"
+LOG_DIR_SDDL = "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FR;;;BU)"
+OLD_LOG_FILE = "honeypot.log"                      # 0.1.7 以前的預設：寫在資料夾根目錄，只有系統管理員讀得到
 # 綁不到是因為 port 被占：10048，或被系統行程獨占的 10013。interface 錯（10049、主機名解析失敗）都不算
 PORT_TAKEN = (errno.EADDRINUSE, errno.EACCES, getattr(errno, "WSAEACCES", errno.EACCES))
 
@@ -437,7 +443,8 @@ def lock_folder(folder: str) -> bool:
 
     有開 UAC 的管理員平常用的是篩選過的 token（Administrators 只拒不准）：什麼都不給的話檔案總管打不開這個資料夾，
     按「繼續」又會讓那個帳號拿到整個資料夾的完全控制。所以一般使用者留「列出資料夾」與兩個 .bat 的讀取執行；
-    Users 那筆不帶 (OI)(CI)，之後才建的 config.json、log、smb_backup.json 只繼承前兩筆，一般使用者讀不到。
+    Users 那筆不帶 (OI)(CI)，之後才建的 config.json、smb_backup.json 只繼承前兩筆，一般使用者讀不到。
+    log 放在 logs\\，那個資料夾另外換成一般使用者唯讀、往下繼承（LOG_DIR_SDDL）。
     """
     def failed(what: str, detail: str) -> bool:
         print(f"  鎖定資料夾權限失敗（{what}）：{detail}")
@@ -453,6 +460,12 @@ def lock_folder(folder: str) -> bool:
     rc = set_dacl(folder, FOLDER_SDDL)
     if rc != 0:
         return failed("換資料夾權限", f"Windows 錯誤 {rc}")
+    # 根目錄換好之後一般使用者已經建不了東西；在那之前放好的 logs 連結（junction / symlink）會把 SYSTEM 寫的 log
+    # 導到別人的資料夾，set_dacl 也只改到連結本身。是連結或不是資料夾就不裝
+    logs = os.path.join(folder, LOG_DIR)
+    if os.path.lexists(logs) and (_is_reparse_point(logs) or not os.path.isdir(logs)):
+        return failed(f"{LOG_DIR} 不是一般資料夾", f"{logs} 是連結或檔案，可能是別人事先放的；刪掉後再按一次 Setup.bat")
+    os.makedirs(logs, exist_ok=True)
     steps = [[icacls, os.path.join(folder, "*"), "/reset", "/T", "/C", "/Q"]]   # 底下清掉明確指定的權限、全部改成繼承
     steps += [[icacls, path, "/grant", f"{USERS}:(RX)", "/Q"]
               for path in (os.path.join(folder, f) for f in USER_FILES) if os.path.exists(path)]
@@ -460,8 +473,34 @@ def lock_folder(folder: str) -> bool:
         proc = run_quiet(cmd)
         if proc.returncode != 0:
             return failed(" ".join(cmd[2:4]), proc_output(proc))
-    print("  這個資料夾只有 Administrators 與 SYSTEM 能改；一般使用者只能執行 Setup.bat / Uninstall.bat"
-          "（config.json 與 log 要用系統管理員身分看）。")
+    # 一定要在 /reset 之後：反過來會被 /reset 改回只繼承上層、一般使用者讀不到
+    rc = set_dacl(logs, LOG_DIR_SDDL)
+    if rc != 0:
+        return failed("換 logs 資料夾權限", f"Windows 錯誤 {rc}")
+    print("  這個資料夾只有 Administrators 與 SYSTEM 能改；一般使用者只能執行 Setup.bat / Uninstall.bat、"
+          f"讀 {LOG_DIR} 資料夾裡的 log（config.json 要用系統管理員身分看）。")
+    return True
+
+
+def _is_reparse_point(path: str) -> bool:
+    """junction、symlink 都是 reparse point；lstat 不跟過去。"""
+    return bool(getattr(os.lstat(path), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def move_log_to_logs_dir() -> bool:
+    """保留現有設定時：log_file 還是舊預設（寫在根目錄、一般使用者讀不到）就改成 logs\\ 底下，只改這一欄。
+
+    跟 disable_in_config 一樣只動原始檔：load_config() 合併過的 cfg 有 DEFAULTS 補的欄位與環境變數注入的密碼。
+    舊的 log 不搬（服務可能正開著當天那個檔），留在根目錄、不會被自動清理。
+    """
+    with open(CONFIG_FILE, "r", encoding="utf-8") as fh:
+        raw: dict = json.load(fh)
+    if raw.get("log_file") != OLD_LOG_FILE:
+        return False
+    raw["log_file"] = DEFAULTS["log_file"]
+    _dump_config(raw)
+    print(f"  log 改寫到 {LOG_DIR} 資料夾（一般使用者可讀）：{CONFIG_FILE} 的 log_file 改成 {raw['log_file']}。")
+    print("  之前的 log 留在這個資料夾根目錄，要用系統管理員身分看，也不會被自動清理。")
     return True
 
 
@@ -636,6 +675,8 @@ def install(args: argparse.Namespace) -> int:
         if ask_yes(f"已經有 {CONFIG_FILE}，要保留現有設定嗎", True):
             try:
                 cfg = load_config(CONFIG_FILE)
+                if not args.config_only and move_log_to_logs_dir():
+                    cfg = load_config(CONFIG_FILE)
             except ConfigError as exc:
                 print(f"現有設定檔有錯：{exc}，改用問答重新建立")
     if cfg is None:

@@ -1,5 +1,5 @@
 {
-    "log_file": "honeypot.log",
+    "log_file": "logs/honeypot.log",
     "log_rotate": { "keep_days": 1827, "daily_max_mb": 50 },
     "state_file": "state.json",
     "services": {
