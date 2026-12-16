@@ -1,0 +1,2 @@
+# .bat 一律 CRLF：cmd 讀只有 LF 的批次檔會從半行開始執行（不靠 core.autocrlf）
+*.bat text eol=crlf

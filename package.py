@@ -100,9 +100,20 @@ def extract_python(zip_path: str, py_dir: str) -> str:
     return pth
 
 
+def copy_crlf(src: str, dst: str) -> None:
+    """.bat 一律寫成 CRLF：cmd 讀只有 LF 的批次檔會算錯位置，從半行、甚至半個中文字開始執行
+    （0.1.6 第一次發布的公開部署包出過事）。工作區的換行看 git 設定與怎麼拿到檔，不能靠它。"""
+    with open(src, "rb") as fh:
+        data = fh.read()
+    with open(dst, "wb") as fh:
+        fh.write(data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    shutil.copystat(src, dst)
+
+
 def copy_sources(root: str, out_dir: str) -> None:
     for name in COPY_FILES:
-        shutil.copy2(os.path.join(root, name), os.path.join(out_dir, name))
+        copy = copy_crlf if name.lower().endswith(".bat") else shutil.copy2
+        copy(os.path.join(root, name), os.path.join(out_dir, name))
     for name in COPY_DIRS:
         dst = os.path.join(out_dir, name)
         if os.path.exists(dst):

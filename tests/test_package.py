@@ -1,5 +1,5 @@
 """package.py：部署包的 _pth 要含 ..、執行期檔案（含密碼的 config.json、log）不能進 zip、
-版本號兩個檔一起 +1。全部在暫存資料夾做，不下載、不碰 dist/。"""
+版本號兩個檔一起 +1、.bat 一律 CRLF。全部在暫存資料夾做，不下載、不碰 dist/。"""
 
 from __future__ import annotations
 
@@ -85,6 +85,35 @@ class BumpTests(_Tmp):
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+class CopyTests(_Tmp):
+    def _root_with(self, bat: bytes) -> str:
+        root = os.path.join(self.tmp, "src")
+        for name in package.COPY_FILES:
+            self._write(os.path.join("src", name), "x\n")
+        for name in package.COPY_DIRS:
+            self._write(os.path.join("src", name, "__init__.py"), "")
+        for name in ("Setup.bat", "Uninstall.bat"):
+            with open(os.path.join(root, name), "wb") as fh:
+                fh.write(bat)
+        return root
+
+    def _copied(self, bat: bytes) -> bytes:
+        out = os.path.join(self.tmp, "out")
+        os.makedirs(out)
+        package.copy_sources(self._root_with(bat), out)
+        with open(os.path.join(out, "Setup.bat"), "rb") as fh:
+            return fh.read()
+
+    def test_lf_bat_packaged_as_crlf(self):
+        """從 LF 的工作區打包（例如沒設 autocrlf 的 clone）：部署包裡的 .bat 照樣是 CRLF。"""
+        lf = "@echo off\nrem 會（\necho 需要提權\n".encode("cp950")
+        self.assertEqual(self._copied(lf), lf.replace(b"\n", b"\r\n"))
+
+    def test_crlf_bat_left_alone(self):
+        crlf = "@echo off\r\necho 需要提權\r\n".encode("cp950")
+        self.assertEqual(self._copied(crlf), crlf)
+
+
 class BatTests(unittest.TestCase):
     """Setup.bat / Uninstall.bat 的提權判斷（真正提權要在部署機上驗）。"""
 
@@ -100,6 +129,13 @@ class BatTests(unittest.TestCase):
                 code = "\n".join(self._lines(name)).lower()
                 self.assertNotIn(" session", code)
                 self.assertIn("fltmc.exe", code)
+
+    def test_repo_bat_files_are_crlf(self):
+        """只有 LF 的 .bat，cmd 會從半行開始執行（.gitattributes 讓任何 checkout 都拿到 CRLF）。"""
+        for name in ("Setup.bat", "Uninstall.bat"):
+            with self.subTest(name), open(os.path.join(ROOT, name), "rb") as fh:
+                data = fh.read()
+                self.assertEqual(data.count(b"\n"), data.count(b"\r\n"))
 
     def test_relaunch_happens_once(self):
         for name in ("Setup.bat", "Uninstall.bat"):
