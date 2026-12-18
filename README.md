@@ -48,7 +48,8 @@ python package.py --no-bump    :: 重做同一版，不改版本號
    鎖不起來（例如資料夾在 FAT32 / exFAT 上）就不繼續安裝。
 3. 之後開機自動啟動。再按一次 `Setup.bat` 可以保留或重做設定並重新登錄（會先停掉正在跑的服務再檢查 port）；
    `Uninstall.bat` 停止並移除服務（設定與 log 留著）；安裝時停用過檔案分享的話會問要不要還原。
-4. **從 0.1.x 升級**：解壓覆蓋舊資料夾後再按一次 `Setup.bat`、選「保留現有設定」（資料夾鎖過之後，
+4. **從 0.1.x 升級**：先 `sc stop Honeypot`、等 `sc query Honeypot` 顯示 `STOPPED`（服務在跑時 `python\` 底下的檔案被占用），
+   再解壓覆蓋舊資料夾、按一次 `Setup.bat`、選「保留現有設定」（資料夾鎖過之後，
    覆蓋要在系統管理員命令提示字元用上面那行 `tar` 做，接著在同一個視窗跑 `Setup.bat`：
    覆蓋時兩個 .bat 可能被換成新檔、少了一般使用者的執行權限，精靈重新鎖一次就補回來）。設定檔沒寫到的服務會用預設值補、預設是開的，
    所以新版多出來的 port 會自動上線，被占用的（例如 RDP 的 3389、WinRM 的 5985、本機 SMTP 的 25）會被關掉並印出來。
@@ -222,6 +223,7 @@ honeypot/
   config.py             預設值、合併、驗證、白名單比對
   notify.py             Event、Notifier（佇列 + worker）、SMTP
   heartbeat.py          每日 heartbeat、state 檔
+  logfile.py            一天一檔 log、保留天數、單日上限
   winservice.py         ctypes 接 Windows SCM、sc.exe 安裝與移除
   services/base.py      TCP / UDP 監聽、socket 綁定規則（open_socket）、ByteReader、例外兜底
   services/__init__.py  名稱登錄表 CATALOG（名稱 → 說明、類別）、create_service()
@@ -234,6 +236,65 @@ honeypot/
 ```
 
 服務執行緒只負責 `notifier.emit(event)`，寄信在另一條執行緒排隊送，SMTP 慢不會卡住新連線。
+
+## 自行修改
+
+程式與測試都在這個 repo、MIT 授權，可以改成自己要的樣子，例如告警不寄 Email、改送 Teams。
+根目錄的 `CLAUDE.md` 寫了架構與各模組職責、告警從哪裡送出、只用標準庫、怎麼跑測試、改動時不能破壞的安全設計；
+在這個資料夾開 Claude Code 會自動讀它，自己改程式也可以拿它當導覽。
+
+需要一台 **Windows** 開發機：Python 3.12 以上、git。做部署包時要能連 python.org 下載 embeddable Python
+（不能上網就先在別台下載 `python-3.13.13-embed-amd64.zip`，帶過來用 `--zip` 指定）。
+
+1. **取得原始碼**，先確認還沒改的時候測試全綠：
+
+   ```bat
+   git clone https://github.com/VincentLiang1/honeypot.git
+   cd honeypot
+   python -m unittest discover -s tests -t .
+   ```
+
+2. **用 Claude Code 說明想要的功能**：在這個資料夾開 Claude Code，用一般的話講清楚，例如
+   「告警不要寄 Email，改送到 Teams 頻道的 webhook；webhook 網址寫在 config.json；安裝精靈要能設定並送一則測試訊息」。
+   一併講清楚：取代 Email 還是並存、哪些通知要送（被連、啟動與關閉、heartbeat）、部署機連不連得到那個服務。
+3. **讓它修改並跑一遍測試**：要它替新功能補測試、跑完整測試全綠才算完成（上面那行 `unittest`）。
+   接著前景試跑一次：用測試用的設定、高 port 啟動（見「開發機執行」），另開視窗 `curl http://127.0.0.1:18080/`，
+   確認 log 有那一行、新的通道真的收到。改完建議 `git commit`，之後才併得了上游的新版。
+4. **做部署包**（自帶 Python 的那份）：
+
+   ```bat
+   python package.py
+   python package.py --zip D:\python-3.13.13-embed-amd64.zip   :: 不能上網時，用事先下載的 zip
+   ```
+
+   產出 `dist\honeypot-<版本>.zip`：embeddable Python 加上你改過的程式碼，不含測試、`config.json`、log。
+   打包會用包裡的 Python 從別的資料夾跑一次 `main.py --help`，跑不起來就不出 zip。
+   每次打包版本號自動 +1（改 `honeypot/__init__.py` 與 `pyproject.toml`，啟動 log 第一行會印），一起 commit。
+   自己的版本號和上游各自往上加，同號不代表同內容，部署紀錄以自己的 commit 為準。
+5. **裝到已經在跑的蜜罐上**：在蜜罐主機的系統管理員命令提示字元，先停服務、等它停好，再解壓覆蓋、重跑精靈：
+
+   ```bat
+   sc stop Honeypot
+   sc query Honeypot
+   tar -xf honeypot-<版本>.zip -C C:\
+   C:\honeypot\Setup.bat
+   ```
+
+   `sc query` 顯示 `STOPPED` 才解壓（服務要先寄完「已關閉」通知，最多約一分鐘）：服務還在跑時 `python\` 底下的檔案被占用，
+   會覆蓋失敗或只覆蓋一半。精靈裡選「保留現有設定」，它會停掉舊服務、重新檢查 port、登錄並啟動新版。
+   - **設定檔與 log 會保留**：部署包裡沒有 `config.json`、`state.json`、`smb_backup.json`、log，解壓只新增與覆蓋程式檔，
+     不會動到它們；`logs` 裡的舊 log 照保留天數（`log_rotate.keep_days`）清理。
+   - 新功能需要新的設定欄位（例如 webhook 網址）：舊的 `config.json` 沒寫的欄位會用程式裡的預設值補，不會寫回檔案。
+     要改就以系統管理員身分編輯 `config.json` 加上那幾欄再跑 `Setup.bat`；或在精靈裡選「不保留」重新問答（會覆蓋整份 `config.json`）。
+   - 改名或刪掉的程式檔，舊的那份會留在資料夾裡（解壓只新增與覆蓋、不刪檔），不會被載入、不影響執行。
+   - 要退回上一版：用同樣步驟解壓上一版的 zip。
+
+最後兩件事：
+
+- **上游出新版時**，要自己把改動併進新版（例如 `git pull` 上游、解衝突），再跑一次完整測試、重新打包。
+  新版改到你也改過的地方時，可以請 Claude Code 對照兩邊的差異合併。
+- **改動大的**（新的通知通道、新服務、碰到網路連線、權限、安裝精靈），部署前建議再做一次程式審查與資安審查，
+  例如在 Claude Code 裡用 `/code-review` 與 `/security-review`，對照 `CLAUDE.md` 的「不能破壞的安全設計」逐條確認。
 
 ## 已知邊界
 
